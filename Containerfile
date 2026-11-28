@@ -30,6 +30,11 @@ RUN --mount=type=bind,from=fetch,source=/tmp/google-chrome.deb,target=/tmp/googl
 COPY --from=fetch /opt/node /opt/node
 RUN ln -s /opt/node/bin/node /usr/local/bin/node && ln -s /opt/node/bin/npm /usr/local/bin/npm \
  && ln -s /usr/bin/google-chrome-stable /usr/local/bin/chrome
+# Disable Chrome's built-in password manager and leak-detection prompts for every managed browser.
+RUN install -d -m 0755 /etc/opt/chrome /etc/opt/chrome/policies /etc/opt/chrome/policies/managed \
+ && printf '%s\n' '{"PasswordManagerEnabled":false,"PasswordLeakDetectionEnabled":false}' \
+      > /etc/opt/chrome/policies/managed/browserctl.json \
+ && chmod 0644 /etc/opt/chrome/policies/managed/browserctl.json
 # ffmpeg encodes recordings as the recorder user (UID and GID 1090); src/recordings/recorder.ts holds the same number.
 RUN groupadd -g 1090 recorder && useradd -u 1090 -g 1090 -M -d /nonexistent -s /usr/sbin/nologin recorder
 # Pair n has the browser user browser<n> (UID 1100+n) and the session user session<n> (UID 1200+n), both in the group

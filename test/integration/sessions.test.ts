@@ -78,6 +78,50 @@ describe('managed sessions', () => {
     }
   });
 
+  it('enforces the managed Chrome policy disabling password prompts', async () => {
+    const policyPath = '/etc/opt/chrome/policies/managed/browserctl.json';
+    assert.equal((await stat(policyPath)).mode & 0o777, 0o644);
+    assert.deepEqual(JSON.parse(await readFile(policyPath, 'utf8')), {
+      PasswordManagerEnabled: false,
+      PasswordLeakDetectionEnabled: false,
+    });
+    const session = await server.sessions.open('agent-a', { kind: 'ephemeral' });
+    try {
+      const pageSession = await visit(session, 'chrome://policy');
+      let policies: Record<string, string> = {};
+      await eventually(async () => {
+        const evaluated = await session.browser!.cdp!.call<{ result?: { value?: Record<string, string> } }>(
+          'Runtime.evaluate',
+          {
+            returnByValue: true,
+            expression: `(() => {
+              const out = {};
+              const walk = (root) => {
+                for (const el of root.querySelectorAll('*')) {
+                  if (el.tagName === 'POLICY-ROW' && el.shadowRoot) {
+                    const name = el.shadowRoot.querySelector('.name')?.textContent?.trim();
+                    const value = el.shadowRoot.querySelector('.value')?.textContent?.trim();
+                    if (name && value !== undefined) out[name] = value;
+                  }
+                  if (el.shadowRoot) walk(el.shadowRoot);
+                }
+              };
+              walk(document);
+              return out;
+            })()`,
+          },
+          pageSession,
+        );
+        policies = evaluated.result?.value ?? {};
+        return policies.PasswordManagerEnabled === 'false' && policies.PasswordLeakDetectionEnabled === 'false';
+      }, 10_000);
+      assert.equal(policies.PasswordManagerEnabled, 'false');
+      assert.equal(policies.PasswordLeakDetectionEnabled, 'false');
+    } finally {
+      await server.sessions.close(session, 'closed');
+    }
+  });
+
   it('gives each session its own users and directories only they and the server read', async () => {
     const first = await server.sessions.open('agent-a', { kind: 'ephemeral' });
     const second = await server.sessions.open('agent-b', { kind: 'ephemeral' });
