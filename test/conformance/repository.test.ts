@@ -72,6 +72,13 @@ describe('image pins', () => {
     assert.ok(containerfile.includes('echo "${CHROME_SHA256}  /tmp/google-chrome.deb" | sha256sum -c -'));
   });
 
+  it('installs the Chrome managed policy disabling password prompts', () => {
+    const containerfile = read('Containerfile');
+    assert.ok(containerfile.includes('/etc/opt/chrome/policies/managed/browserctl.json'));
+    assert.ok(containerfile.includes('"PasswordManagerEnabled":false'));
+    assert.ok(containerfile.includes('"PasswordLeakDetectionEnabled":false'));
+  });
+
   it('pins Node.js, its archive digest, and the base image digest', () => {
     const containerfile = read('Containerfile');
     assert.match(containerfile, /^ARG NODE_VERSION=\d+\.\d+\.\d+$/m);

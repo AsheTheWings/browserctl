@@ -166,6 +166,11 @@ describe('built image', () => {
         'install ok installed',
         'the runtime uses the regular Chrome Stable package',
       );
+      assert.deepEqual(
+        JSON.parse(podman(['exec', CONTAINER, 'cat', '/etc/opt/chrome/policies/managed/browserctl.json'])),
+        { PasswordManagerEnabled: false, PasswordLeakDetectionEnabled: false },
+        'the image disables Chrome password prompts through managed policy',
+      );
       client = await mcpClient(port, token);
       const guide = await client.client.readResource({ uri: 'browserctl://guides/tasks' });
       const guideText = guide.contents[0] && 'text' in guide.contents[0] ? guide.contents[0].text : '';
