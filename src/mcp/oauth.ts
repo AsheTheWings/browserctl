@@ -571,7 +571,8 @@ export class McpOAuth {
         'content-type': 'text/html; charset=utf-8',
         'content-length': Buffer.byteLength(body),
         'referrer-policy': 'same-origin',
-        'content-security-policy': `default-src 'none'; form-action 'self' https://github.com ${pending.redirectUri}; frame-ancestors 'none'`,
+        // Omit form-action: Chromium enforces it across the full redirect chain, including client redirects after redirect_uri.
+        'content-security-policy': "default-src 'none'; base-uri 'none'; frame-ancestors 'none'",
       }).end(body);
       return;
     }

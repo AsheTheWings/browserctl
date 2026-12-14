@@ -94,7 +94,9 @@ describe('MCP OAuth 2.1 endpoint', () => {
     const consentPage = await fetch(consentUrl.href, { redirect: 'manual' });
     assert.equal(consentPage.status, 200);
     assert.equal(consentPage.headers.get('referrer-policy'), 'same-origin');
-    assert.match(consentPage.headers.get('content-security-policy')!, new RegExp(`form-action 'self' https://github\\.com ${redirectUri.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    const consentCsp = consentPage.headers.get('content-security-policy')!;
+    assert.equal(consentCsp, "default-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    assert.doesNotMatch(consentCsp, /\bform-action\b/);
 
     // Cross-origin POST to consent is rejected (login CSRF defense).
     const badOrigin = await fetch(consentUrl.href, { method: 'POST', headers: { origin: 'https://evil.example' }, redirect: 'manual' });
