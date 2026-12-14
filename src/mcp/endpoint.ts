@@ -15,7 +15,7 @@ import {
   type Tool,
 } from '@modelcontextprotocol/sdk/types.js';
 import type { AuditLog } from '../audit.ts';
-import { bearerToken, pathToken, type TokenStore } from '../auth/tokens.ts';
+import { bearerToken, type TokenStore } from '../auth/tokens.ts';
 import { BrowserctlError, publicMessage } from '../errors.ts';
 import { MAX_PROFILE_NOTE_LENGTH } from '../profiles/note-limits.ts';
 import { profileProvider, type ProfileNote, type ProfileStore } from '../profiles/store.ts';
@@ -600,17 +600,10 @@ export class McpEndpoint {
   }
 
   async #handle(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
-    let client: string | undefined;
-    if (url.pathname === '/mcp') {
-      client = this.#options.tokens.authenticate(bearerToken(request.headers.authorization));
-      if (!client) {
-        return sendJson(response, 401, { error: 'a valid client token is required', errorClass: 'unauthorized' }, { 'www-authenticate': 'Bearer' });
-      }
-    } else {
-      client = this.#options.tokens.authenticatePath(pathToken(url.pathname));
-      if (!client) {
-        return sendJson(response, 404, { error: 'not found', errorClass: 'not_found' });
-      }
+    if (url.pathname !== '/mcp') return sendJson(response, 404, { error: 'not found', errorClass: 'not_found' });
+    const client = this.#options.tokens.authenticate(bearerToken(request.headers.authorization));
+    if (!client) {
+      return sendJson(response, 401, { error: 'a valid client token is required', errorClass: 'unauthorized' }, { 'www-authenticate': 'Bearer' });
     }
     const header = request.headers['mcp-session-id'];
     const id = typeof header === 'string' ? header : undefined;

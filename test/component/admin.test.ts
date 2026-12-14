@@ -101,21 +101,6 @@ describe('admin CLI and token store', () => {
     assert.equal(persisted.canManageSessions('agent-a'), false);
   });
 
-  it('allows and denies path authentication without rotating the client token', async () => {
-    const { lines, output } = capture();
-    assert.equal(await main(['admin', 'tokens', 'path-auth', 'agent-a', 'invalid'], environment, output), 2);
-    assert.equal(await main(['admin', 'tokens', 'path-auth', 'missing', 'allow'], environment, output), 1);
-    assert.equal(await main(['admin', 'tokens', 'path-auth', 'agent-a', 'allow'], environment, output), 0);
-    assert.equal(lines.out.at(-1), 'agent-a: path auth allowed');
-    const persisted = new TokenStore(server.config.stateDirectory);
-    await persisted.load();
-    assert.equal(persisted.canAuthenticateByPath('agent-a'), true);
-    assert.equal(await main(['admin', 'tokens', 'path-auth', 'agent-a', 'deny'], environment, output), 0);
-    assert.equal(lines.out.at(-1), 'agent-a: path auth denied');
-    await persisted.load();
-    assert.equal(persisted.canAuthenticateByPath('agent-a'), false);
-  });
-
   it('allows and denies stateless mode without rotating the client token', async () => {
     const { lines, output } = capture();
     assert.equal(await main(['admin', 'tokens', 'stateless', 'agent-a', 'invalid'], environment, output), 2);

@@ -77,11 +77,8 @@ server's user can open.
 ## Agent MCP
 
 Agents connect to `/mcp` over MCP's streamable HTTP transport and send their
-client token as `Authorization: Bearer <token>`. Clients that cannot send custom
-headers can be granted opt-in path authentication with
-`node bin/browserctl.ts admin tokens path-auth <name> allow` and connect to
-`/mcp/<token>`. Clients that create a new MCP session per tool call can be
-granted opt-in stateless mode with
+client token as `Authorization: Bearer <token>`. Clients that create a new MCP
+session per tool call can be granted opt-in stateless mode with
 `node bin/browserctl.ts admin tokens stateless <name> allow`, which keeps opened
 browser sessions alive across MCP calls and addresses them by `session_id`.
 By default each MCP connection binds at
