@@ -263,13 +263,6 @@ export class BrowserctlServer {
       await this.audit.record(ADMIN_CLIENT, 'token.loopback', client, { allowed: args.allowed });
       return { name: client, allowed: args.allowed };
     });
-    this.admin.handle('tokens.path_auth', async (args) => {
-      const client = name(args);
-      if (typeof args.allowed !== 'boolean') throw new BrowserctlError('invalid_request', 'allowed must be true or false');
-      await this.tokens.setPathAuth(client, args.allowed);
-      await this.audit.record(ADMIN_CLIENT, 'token.path_auth', client, { allowed: args.allowed });
-      return { name: client, allowed: args.allowed };
-    });
     this.admin.handle('tokens.stateless', async (args) => {
       const client = name(args);
       if (typeof args.allowed !== 'boolean') throw new BrowserctlError('invalid_request', 'allowed must be true or false');
