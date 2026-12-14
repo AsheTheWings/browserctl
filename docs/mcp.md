@@ -9,6 +9,16 @@ client token as `Authorization: Bearer <token>`. A missing, wrong, or revoked
 token is refused, and revoking a token closes that client's MCP connections
 and the session they opened.
 
+In production, setting `BROWSERCTL_MCP_OAUTH_REDIRECT_URIS` enables OAuth 2.1
+with Dynamic Client Registration (`/.well-known/oauth-protected-resource/mcp`,
+`/.well-known/oauth-authorization-server`, `/oauth/register`, `/oauth/authorize`,
+`/oauth/token`, and `/oauth/revoke`), backed by the configured GitHub owner
+sign-in. Unauthenticated `/mcp` requests answer `401` with a `resource_metadata`
+challenge. OAuth-authenticated clients own isolated sessions under `oauth:<id>`,
+use stateless `session_id` routing, and hold loopback permission (still bounded
+by `BROWSERCTL_LOOPBACK_DENY_PORTS`). OAuth client registrations and hashed
+tokens persist in the state directory across server restarts.
+
 Each MCP connection binds at most one browser session, and tool descriptions
 carry the guidance for session reuse, operator takeover, loopback access,
 element targeting, inline snapshots and screenshots, and out-of-band secrets.

@@ -48,6 +48,7 @@ export interface ServerConfig extends AdminConfig {
   providerTokenFile?: string;
   loopbackProxy?: LoopbackProxyConfig;
   extraCaCertFile?: string;
+  mcpOAuthRedirectUris?: string[];
 }
 
 /** Reads a layer file from disk; a missing file is an absent layer. */
@@ -165,6 +166,40 @@ export function loadAdminConfig(environment: Record<string, string | undefined>,
   };
 }
 
+/** Parse comma-separated HTTPS redirect URIs for MCP OAuth dynamic client registration. */
+export function parseOAuthRedirectUris(raw: string): string[] {
+  if (raw === '') return [];
+  const items = raw.split(',').map((item) => item.trim());
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const item of items) {
+    if (!item || /[\s\\]/.test(item) || [...item].some((ch) => ch.charCodeAt(0) <= 32 || ch.charCodeAt(0) >= 127)) {
+      throw new Error('want comma-separated HTTPS callback URLs without whitespace');
+    }
+    let url: URL;
+    try {
+      url = new URL(item);
+    } catch {
+      throw new Error('want comma-separated HTTPS callback URLs');
+    }
+    if (
+      url.protocol !== 'https:' ||
+      !url.hostname ||
+      url.username !== '' ||
+      url.password !== '' ||
+      url.pathname === '/' ||
+      url.search !== '' ||
+      url.hash !== ''
+    ) {
+      throw new Error('each redirect URI must be an HTTPS URL with a path and no query, fragment, or credentials');
+    }
+    if (seen.has(item)) throw new Error('duplicate redirect URI');
+    seen.add(item);
+    result.push(item);
+  }
+  return result;
+}
+
 export function loadServerConfig(environment: Record<string, string | undefined>, read: LayerReader = diskReader): ServerConfig {
   const { profile, values } = resolve('server', environment, read);
   const integer = (name: string) => Number(values.get(name));
@@ -219,6 +254,15 @@ export function loadServerConfig(environment: Record<string, string | undefined>
     throw new ConfigError([`BROWSERCTL_LOOPBACK_DENY_PORTS: ${(error as Error).message}`]);
   }
   const extraCaCertFile = values.get('BROWSERCTL_EXTRA_CA_CERT_FILE');
+  let mcpOAuthRedirectUris: string[];
+  try {
+    mcpOAuthRedirectUris = parseOAuthRedirectUris(values.get('BROWSERCTL_MCP_OAUTH_REDIRECT_URIS')!);
+  } catch (error) {
+    throw new ConfigError([`BROWSERCTL_MCP_OAUTH_REDIRECT_URIS: ${(error as Error).message}`]);
+  }
+  if (mcpOAuthRedirectUris.length > 0 && profile !== 'production') {
+    throw new ConfigError(['BROWSERCTL_MCP_OAUTH_REDIRECT_URIS: only applies to production']);
+  }
   return {
     profile,
     stateDirectory: values.get('BROWSERCTL_STATE_DIRECTORY')!,
@@ -241,5 +285,6 @@ export function loadServerConfig(environment: Record<string, string | undefined>
     ...(providerTokenFile && { providerTokenFile }),
     ...(loopbackProxyPort > 0 && { loopbackProxy: { port: loopbackProxyPort, hosts: loopbackHosts, denyPorts: loopbackDenyPorts } }),
     ...(extraCaCertFile && { extraCaCertFile }),
+    ...(mcpOAuthRedirectUris.length > 0 && { mcpOAuthRedirectUris }),
   };
 }

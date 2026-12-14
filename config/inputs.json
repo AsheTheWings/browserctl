@@ -145,6 +145,14 @@
       "description": "An owner-only file holding the dashboard's GitHub OAuth app client secret."
     },
     {
+      "name": "BROWSERCTL_MCP_OAUTH_REDIRECT_URIS",
+      "shape": { "type": "string", "empty": true },
+      "class": "configuration",
+      "processes": ["server"],
+      "defaults": { "development": "", "production": "" },
+      "description": "Comma-separated HTTPS callback URIs approved for MCP OAuth 2.1 dynamic client registration; empty disables MCP OAuth."
+    },
+    {
       "name": "BROWSERCTL_DASHBOARD_PASSWORD_FILE",
       "shape": { "type": "path", "empty": true },
       "class": "protected",
