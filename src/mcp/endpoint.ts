@@ -39,6 +39,7 @@ import { TASK_NAME, type TaskStore } from '../tasks/store.ts';
 import { emitEvent, inSpan } from '../telemetry/signals.ts';
 import { ALLOWED_TOOLS, playwrightTools } from './allowlist.ts';
 import { readGuide, GUIDES } from './guides.ts';
+import { isOAuthClient, type McpOAuth } from './oauth.ts';
 import { attachScreenshotImage } from './screenshot.ts';
 import { inlineActionSnapshot } from './snapshot.ts';
 import { PlaywrightWorker, type WorkerOptions } from './worker-client.ts';
@@ -52,6 +53,7 @@ function profileNote({ client, text, updatedAt }: ProfileNote) {
 
 export interface EndpointOptions {
   tokens: TokenStore;
+  oauth?: McpOAuth;
   sessions: SessionManager;
   profiles: ProfileStore;
   providers: Providers;
@@ -599,11 +601,21 @@ export class McpEndpoint {
     sendJson(response, 200, { loaded: uploaded.loaded });
   }
 
+  #isStateless(client: string): boolean {
+    return isOAuthClient(client) || this.#options.tokens.isStateless(client);
+  }
+
+  #canAccessLoopback(client: string): boolean {
+    return isOAuthClient(client) || this.#options.tokens.canAccessLoopback(client);
+  }
+
   async #handle(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
     if (url.pathname !== '/mcp') return sendJson(response, 404, { error: 'not found', errorClass: 'not_found' });
-    const client = this.#options.tokens.authenticate(bearerToken(request.headers.authorization));
+    const token = bearerToken(request.headers.authorization);
+    const client = this.#options.tokens.authenticate(token) ?? this.#options.oauth?.authenticate(token);
     if (!client) {
-      return sendJson(response, 401, { error: 'a valid client token is required', errorClass: 'unauthorized' }, { 'www-authenticate': 'Bearer' });
+      const challenge = this.#options.oauth ? this.#options.oauth.wwwAuthenticateHeader() : 'Bearer';
+      return sendJson(response, 401, { error: 'a valid client token is required', errorClass: 'unauthorized' }, { 'www-authenticate': challenge });
     }
     const header = request.headers['mcp-session-id'];
     const id = typeof header === 'string' ? header : undefined;
@@ -683,7 +695,7 @@ export class McpEndpoint {
     };
     server.setRequestHandler(ListToolsRequestSchema, async () => {
       const base = [...SESSION_TOOLS, ...(await playwrightTools())];
-      return { tools: this.#options.tokens.isStateless(client) ? base.map(customizeStatelessTool) : base };
+      return { tools: this.#isStateless(client) ? base.map(customizeStatelessTool) : base };
     });
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
       this.#call(connection, request.params.name, request.params.arguments ?? {}, extra.signal));
@@ -702,7 +714,7 @@ export class McpEndpoint {
     const attributes = { 'browserctl.tool': known ? name : 'unknown', ...(connection.session && { 'browserctl.session.id': connection.session.id }) };
     return inSpan('browserctl.mcp.tool_call', attributes, async (span) => {
       if (!known) throw new BrowserctlError('not_found', `unknown tool ${name}`);
-      const stateless = this.#options.tokens.isStateless(connection.client);
+      const stateless = this.#isStateless(connection.client);
       if (!stateless && connection.session) this.#options.sessions.touch(connection.session);
       if (SESSION_TOOL_NAMES.has(name)) return this.#sessionTool(connection, name, args, signal, stateless, span);
       const { session, worker, toolArgs } = this.#targetSession(connection, args, stateless, span);
@@ -856,7 +868,7 @@ export class McpEndpoint {
       }
       case 'session_open': {
         const { source, waitSeconds, loopbackPorts } = await resolveSource(args, providers, profiles);
-        if (loopbackPorts.length > 0 && !this.#options.tokens.canAccessLoopback(connection.client)) {
+        if (loopbackPorts.length > 0 && !this.#canAccessLoopback(connection.client)) {
           throw new BrowserctlError('unauthorized', 'this client cannot allow loopback ports');
         }
         try {
@@ -981,7 +993,7 @@ export class McpEndpoint {
         return text({ cleared });
       }
       case 'session_loopback_allow': {
-        if (!this.#options.tokens.canAccessLoopback(connection.client)) {
+        if (!this.#canAccessLoopback(connection.client)) {
           throw new BrowserctlError('unauthorized', 'this client cannot allow loopback ports');
         }
         const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);

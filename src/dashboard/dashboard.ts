@@ -58,10 +58,16 @@ const WORKSPACE_HEADERS = {
   ),
 };
 
+export interface McpOAuthCallbackHandler {
+  handlesCallback(url: URL): boolean;
+  handleGithubCallback(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void>;
+}
+
 export interface DashboardOptions {
   publicBaseUrl: string;
   auth: DashboardAuth;
   signIn: { github: GithubSignIn } | { password: PasswordSignIn };
+  mcpOAuth?: McpOAuthCallbackHandler;
   sessions: SessionManager;
   profiles: ProfileStore;
   tasks: TaskStore;
@@ -128,7 +134,12 @@ export class Dashboard {
     const { signIn } = this.#options;
     if ('github' in signIn && request.method === 'GET') {
       if (path === `${PREFIX}/login`) return this.#startSignIn(response, signIn.github);
-      if (path === CALLBACK_PATH) return this.#finishSignIn(request, response, url, signIn.github);
+      if (path === CALLBACK_PATH) {
+        if (this.#options.mcpOAuth?.handlesCallback(url)) {
+          return this.#options.mcpOAuth.handleGithubCallback(request, response, url);
+        }
+        return this.#finishSignIn(request, response, url, signIn.github);
+      }
     } else if ('password' in signIn && request.method === 'POST' && path === `${PREFIX}/login`) {
       return this.#passwordSignIn(request, response, signIn.password);
     }

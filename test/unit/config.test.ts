@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { loadAdminConfig, loadServerConfig } from '../../src/config/config.ts';
+import { loadAdminConfig, loadServerConfig, parseOAuthRedirectUris } from '../../src/config/config.ts';
 import { ConfigError, check, parseLines, parseProviders, resolve, type LayerFile } from '../../src/config/schema.ts';
 
 const HOME = { HOME: '/home/someone' };
@@ -261,5 +261,30 @@ describe('external providers', () => {
   it('makes the server refuse to start on a malformed entry', () => {
     const found = problems(() => loadServerConfig({ ...SERVER, BROWSERCTL_PROVIDERS: '[{"name":"x"}]' }, none));
     assert.match(found[0]!, /^BROWSERCTL_PROVIDERS: entry 0/);
+  });
+});
+
+describe('MCP OAuth redirect URIs', () => {
+  it('parses valid HTTPS callback lists and refuses malformed or development entries', () => {
+    assert.deepEqual(parseOAuthRedirectUris(''), []);
+    assert.deepEqual(
+      parseOAuthRedirectUris('https://client.example/callback, https://second.example/r/cb'),
+      ['https://client.example/callback', 'https://second.example/r/cb'],
+    );
+    for (const bad of [
+      'http://client.example/callback',
+      'https://client.example/',
+      'https://client.example/cb?a=1',
+      'https://client.example/cb#frag',
+      'https://user:pass@client.example/cb',
+      'https://client.example/cb,',
+      'https://client.example/cb,https://client.example/cb',
+    ]) {
+      assert.throws(() => parseOAuthRedirectUris(bad));
+    }
+    const devProblems = problems(() =>
+      loadServerConfig({ ...SERVER, BROWSERCTL_MCP_OAUTH_REDIRECT_URIS: 'https://client.example/callback' }, none),
+    );
+    assert.ok(devProblems.some((p) => p.includes('BROWSERCTL_MCP_OAUTH_REDIRECT_URIS: only applies to production')));
   });
 });

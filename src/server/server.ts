@@ -21,6 +21,7 @@ import { PasswordSignIn } from '../dashboard/password.ts';
 import { Screencasts } from '../dashboard/screencast.ts';
 import { displayOpener } from '../browser/display.ts';
 import { McpEndpoint } from '../mcp/endpoint.ts';
+import { McpOAuth } from '../mcp/oauth.ts';
 import { Providers } from '../providers/external.ts';
 import { LocalProvider } from '../providers/local.ts';
 import { MANAGED_PROVIDER } from '../providers/sources.ts';
@@ -90,6 +91,7 @@ export class BrowserctlServer {
   readonly relay = new Relay();
   readonly sessions: SessionManager;
   readonly mcp: McpEndpoint;
+  readonly mcpOAuth: McpOAuth | undefined;
   readonly providers: Providers;
   #localProvider: LocalProvider | undefined;
   readonly admin = new AdminServer();
@@ -141,13 +143,25 @@ export class BrowserctlServer {
     this.recordings = new RecordingStore(config.recordingsDirectory, config.recordingsCapBytes);
     this.recorder = new Recorder({ sessions: this.sessions, screencasts: this.screencasts, store: this.recordings, path: config.path });
     const { dashboard } = config;
+    const githubSignIn = dashboard.type === 'github' ? new GithubSignIn(dashboard, config.publicBaseUrl, githubRequest) : undefined;
     this.dashboardAuth = new DashboardAuth(config.stateDirectory, dashboard.type === 'github' ? dashboard.ownerId : undefined);
+    this.mcpOAuth = githubSignIn && dashboard.type === 'github' && config.mcpOAuthRedirectUris?.length
+      ? new McpOAuth({
+        stateDirectory: config.stateDirectory,
+        publicBaseUrl: config.publicBaseUrl,
+        ownerId: dashboard.ownerId,
+        approvedRedirects: config.mcpOAuthRedirectUris,
+        github: githubSignIn,
+        audit: this.audit,
+      })
+      : undefined;
     this.dashboard = new Dashboard({
       publicBaseUrl: config.publicBaseUrl,
       auth: this.dashboardAuth,
-      signIn: dashboard.type === 'github'
-        ? { github: new GithubSignIn(dashboard, config.publicBaseUrl, githubRequest) }
-        : { password: new PasswordSignIn(dashboard.passwordFile) },
+      signIn: githubSignIn
+        ? { github: githubSignIn }
+        : { password: new PasswordSignIn((dashboard as Extract<typeof dashboard, { type: 'password' }>).passwordFile) },
+      ...(this.mcpOAuth && { mcpOAuth: this.mcpOAuth }),
       sessions: this.sessions,
       profiles: this.profiles,
       tasks: this.tasks,
@@ -160,6 +174,7 @@ export class BrowserctlServer {
     });
     this.mcp = new McpEndpoint({
       tokens: this.tokens,
+      ...(this.mcpOAuth && { oauth: this.mcpOAuth }),
       sessions: this.sessions,
       profiles: this.profiles,
       providers: this.providers,
@@ -207,7 +222,12 @@ export class BrowserctlServer {
     await step('clean up interrupted task cache changes', () => this.tasks.sweepLeftovers());
     await this.tokens.load();
     await this.dashboardAuth.load();
+    await this.mcpOAuth?.load();
     this.tokens.onRevoked((client) => {
+      void this.mcp.closeClient(client);
+      void this.sessions.closeClient(client, 'revoked');
+    });
+    this.mcpOAuth?.onRevoked((client) => {
       void this.mcp.closeClient(client);
       void this.sessions.closeClient(client, 'revoked');
     });
@@ -215,6 +235,7 @@ export class BrowserctlServer {
     this.http.route('/healthz', (_request, response) => sendJson(response, 200, { status: 'ok' }));
     this.relay.mount(this.http);
     this.mcp.mount(this.http);
+    this.mcpOAuth?.mount(this.http);
     this.forwarder.mount(this.http);
     this.dashboard.mount(this.http);
     if (config.providerTokenFile) {

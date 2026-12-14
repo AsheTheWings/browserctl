@@ -7,7 +7,13 @@ deployer confine?
 
 A client is named and holds one token. The server stores only the token's
 SHA-256 hash, in the state directory, and revoking it closes that client's
-MCP connections and browser sessions at once. The
+MCP connections and browser sessions at once. When MCP OAuth 2.1 is enabled in
+production, dynamic client registrations are restricted to the configured HTTPS
+callback URIs, require explicit same-origin consent and GitHub owner
+verification with PKCE S256, store only SHA-256 hashes of client secrets and
+access/refresh tokens, rotate refresh tokens on use, and bind each OAuth client
+to its own isolated sessions without granting cross-client session management
+or profile note writes. The
 admin command reaches the server through a Unix socket in the state
 directory that only the server's user can open.
 

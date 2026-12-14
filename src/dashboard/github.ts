@@ -14,9 +14,12 @@ const GITHUB = 'https://github.com/login/oauth';
 const API = 'https://api.github.com';
 const API_HEADERS = { accept: 'application/vnd.github+json', 'user-agent': 'browserctl', 'x-github-api-version': '2026-03-10' };
 
+export type GithubSignInPurpose = 'dashboard' | 'mcp';
+
 interface Pending {
   browser: string;
   verifier: string;
+  purpose: GithubSignInPurpose;
   expiresAt: number;
 }
 
@@ -35,14 +38,14 @@ export class GithubSignIn {
     this.#request = request;
   }
 
-  start(now = Date.now()): { location: string; browser: string } {
+  start(now = Date.now(), purpose: GithubSignInPurpose = 'dashboard'): { location: string; browser: string; state: string } {
     for (const [state, entry] of this.#pending) if (entry.expiresAt <= now) this.#pending.delete(state);
     if (this.#pending.size >= MAX_PENDING) this.#pending.delete(this.#pending.keys().next().value!);
 
     const state = randomToken();
     const browser = randomToken();
     const verifier = randomToken();
-    this.#pending.set(state, { browser, verifier, expiresAt: now + STATE_SECONDS * 1000 });
+    this.#pending.set(state, { browser, verifier, purpose, expiresAt: now + STATE_SECONDS * 1000 });
     const query = new URLSearchParams({
       client_id: this.#config.clientId,
       redirect_uri: this.#callback,
@@ -51,7 +54,15 @@ export class GithubSignIn {
       code_challenge_method: 'S256',
       allow_signup: 'false',
     });
-    return { location: `${GITHUB}/authorize?${query}`, browser };
+    return { location: `${GITHUB}/authorize?${query}`, browser, state };
+  }
+
+  /** Whether a pending GitHub callback URL belongs to the dashboard or MCP OAuth flow. */
+  pendingPurpose(url: URL, now = Date.now()): GithubSignInPurpose | undefined {
+    const states = url.searchParams.getAll('state');
+    if (states.length !== 1) return undefined;
+    const entry = this.#pending.get(states[0]!);
+    return entry && entry.expiresAt > now ? entry.purpose : undefined;
   }
 
   async complete(url: URL, browser: string | undefined, now = Date.now()): Promise<number> {
