@@ -3,6 +3,7 @@
 
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Span } from '@opentelemetry/api';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
@@ -66,7 +67,20 @@ export interface EndpointOptions {
 }
 
 const SWEEP_INTERVAL_MS = 60_000;
+const RECENT_CLOSE_TTL_MS = 3_600_000;
+const MAX_RECENT_CLOSES = 256;
 type McpCloseReason = 'idle' | 'client_closed' | 'revoked' | 'shutdown';
+
+interface DetachedSession {
+  session: Session;
+  worker: PlaywrightWorker;
+}
+
+interface RecentClose {
+  client: string;
+  reason: CloseReason;
+  closedAt: number;
+}
 
 interface Connection {
   id: string;
@@ -297,6 +311,63 @@ const SESSION_TOOLS: Tool[] = [
   },
 ];
 const SESSION_TOOL_NAMES = new Set(SESSION_TOOLS.map((tool) => tool.name));
+const STATELESS_SESSION_ID_REQUIRED = new Set([
+  'session_close',
+  'session_file_put',
+  'session_file_get',
+  'session_secret_prepare',
+  'session_secrets_list',
+  'session_secrets_clear',
+  'session_loopback_allow',
+  'session_loopback_list',
+  'session_loopback_clear',
+  'task_run',
+]);
+const SESSION_ID_PROPERTY = {
+  type: 'string',
+  pattern: sessionIdPattern.source,
+  description: 'Session ID returned by session_open (id field).',
+};
+const STATELESS_SESSION_OPEN_DESCRIPTION =
+  'Open a browser session and return its id. Pass that id as session_id to subsequent browser_*, session_*, and task_run calls; ' +
+  'sessions stay open across MCP calls until you call session_close or they idle out. Check session_status first to list open sessions you can reuse. ' +
+  'Use providers_list and profiles_list to discover choices. To attach to an existing browser, pass provider with source: {"type":"existing"} (requires operator approval). ' +
+  'For managed sessions, pass ephemeral: true or profile (optionally with provider, wait_seconds 0-60 to queue on capacity, and loopback_ports to allow 127.0.0.1 ports immediately). ' +
+  'If a managed session hits a CAPTCHA, anti-bot challenge, MFA, or interactive sign-in, keep it open, report its id and dashboard_url so the user can click Take over in the live view, and wait until session_status reports takeover: false.';
+const STATELESS_SESSION_STATUS_DESCRIPTION =
+  'Check live sessions owned by this client. Pass session_id to inspect one session (including takeover state and dashboard_url for managed sessions, ' +
+  'or bound: false with previous_close_reason if it expired or disconnected), or omit session_id to list all open sessions owned by this client. ' +
+  'While takeover is true, browser_* tools and task_run refuse calls until the operator hands control back.';
+const STATELESS_SESSION_CLOSE_DESCRIPTION =
+  'Close the browser session named by session_id (detaches without closing an existing browser). ' +
+  'Call this when finished with a session or switching provider/profile.';
+
+function withSessionId(tool: Tool, required: boolean): Tool {
+  const schema = tool.inputSchema;
+  const properties = {
+    ...(schema.properties ?? {}),
+    session_id: SESSION_ID_PROPERTY,
+  };
+  const nextRequired = required
+    ? [...new Set([...(schema.required ?? []), 'session_id'])]
+    : schema.required;
+  return {
+    ...tool,
+    inputSchema: {
+      ...schema,
+      properties,
+      ...(nextRequired && { required: nextRequired }),
+    },
+  };
+}
+
+function customizeStatelessTool(tool: Tool): Tool {
+  if (tool.name === 'session_open') return { ...tool, description: STATELESS_SESSION_OPEN_DESCRIPTION };
+  if (tool.name === 'session_status') return withSessionId({ ...tool, description: STATELESS_SESSION_STATUS_DESCRIPTION }, false);
+  if (tool.name === 'session_close') return withSessionId({ ...tool, description: STATELESS_SESSION_CLOSE_DESCRIPTION }, true);
+  if (STATELESS_SESSION_ID_REQUIRED.has(tool.name) || ALLOWED_TOOLS.has(tool.name)) return withSessionId(tool, true);
+  return tool;
+}
 
 function text(value: unknown): CallToolResult {
   return { content: [{ type: 'text', text: JSON.stringify(value, null, 2) }] };
@@ -426,6 +497,8 @@ async function resolveSource(args: Record<string, unknown>, providers: Providers
 export class McpEndpoint {
   readonly #options: EndpointOptions;
   readonly #connections = new Map<string, Connection>();
+  readonly #detached = new Map<string, DetachedSession>();
+  readonly #recentCloses = new Map<string, RecentClose>();
   readonly #secrets = new SessionSecretStore();
   #sweeper: NodeJS.Timeout | undefined;
 
@@ -433,6 +506,13 @@ export class McpEndpoint {
     this.#options = options;
     options.sessions.onClose((session, reason) => {
       this.#secrets.deleteSession(session.id);
+      if (this.#detached.delete(session.id)) {
+        if (reason === 'closed' || reason === 'revoked' || reason === 'shutdown') {
+          this.#recentCloses.delete(session.id);
+        } else {
+          this.#recordRecentClose(session.id, session.client, reason);
+        }
+      }
       for (const connection of this.#connections.values()) {
         if (connection.session === session) {
           connection.lastCloseReason = reason === 'closed' ? undefined : reason;
@@ -452,6 +532,10 @@ export class McpEndpoint {
   /** Drop connections that bind no session, hold no active SSE stream, and have been idle past the idle timeout. */
   async sweep(now: number): Promise<void> {
     this.#secrets.sweep(now);
+    const recentTtl = Math.max(this.#options.idleSeconds * 1000, RECENT_CLOSE_TTL_MS);
+    for (const [id, entry] of this.#recentCloses) {
+      if (now - entry.closedAt >= recentTtl) this.#recentCloses.delete(id);
+    }
     const idleMs = this.#options.idleSeconds * 1000;
     const idle = [...this.#connections.values()].filter(
       (entry) => !entry.session && !entry.opening && entry.activeStreams === 0 && now - entry.lastSeen >= idleMs,
@@ -464,15 +548,32 @@ export class McpEndpoint {
     return this.#connections.size;
   }
 
-  /** Drop every connection of a client, such as when its token is revoked. */
+  /** Close every detached session owned by a client, such as when stateless mode is denied or revoked. */
+  async closeDetachedClient(client: string, reason: CloseReason = 'closed'): Promise<void> {
+    const owned = [...this.#detached.values()].filter((entry) => entry.session.client === client);
+    for (const [id, entry] of this.#recentCloses) {
+      if (entry.client === client) this.#recentCloses.delete(id);
+    }
+    await Promise.all(owned.map((entry) => this.#options.sessions.close(entry.session, reason)));
+  }
+
+  /** Drop every connection and detached session of a client, such as when its token is revoked. */
   async closeClient(client: string): Promise<void> {
-    await Promise.all([...this.#connections.values()].filter((entry) => entry.client === client).map((entry) => this.#drop(entry, 'revoked')));
+    await Promise.all([
+      ...([...this.#connections.values()].filter((entry) => entry.client === client).map((entry) => this.#drop(entry, 'revoked'))),
+      this.closeDetachedClient(client, 'revoked'),
+    ]);
   }
 
   async stop(): Promise<void> {
     clearInterval(this.#sweeper);
     this.#secrets.clearAll();
-    await Promise.all([...this.#connections.values()].map((entry) => this.#drop(entry, 'shutdown')));
+    this.#recentCloses.clear();
+    const detached = [...this.#detached.values()];
+    await Promise.all([
+      ...([...this.#connections.values()].map((entry) => this.#drop(entry, 'shutdown'))),
+      ...detached.map((entry) => this.#options.sessions.close(entry.session, 'shutdown')),
+    ]);
   }
 
   async #handleSecretUpload(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
@@ -587,7 +688,10 @@ export class McpEndpoint {
         onsessionclosed: () => void this.#drop(connection, 'client_closed'),
       }),
     };
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...SESSION_TOOLS, ...(await playwrightTools())] }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      const base = [...SESSION_TOOLS, ...(await playwrightTools())];
+      return { tools: this.#options.tokens.isStateless(client) ? base.map(customizeStatelessTool) : base };
+    });
     server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
       this.#call(connection, request.params.name, request.params.arguments ?? {}, extra.signal));
     server.setRequestHandler(ListResourcesRequestSchema, async () => ({
@@ -603,15 +707,16 @@ export class McpEndpoint {
   #call(connection: Connection, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> {
     const known = SESSION_TOOL_NAMES.has(name) || ALLOWED_TOOLS.has(name);
     const attributes = { 'browserctl.tool': known ? name : 'unknown', ...(connection.session && { 'browserctl.session.id': connection.session.id }) };
-    return inSpan('browserctl.mcp.tool_call', attributes, async () => {
+    return inSpan('browserctl.mcp.tool_call', attributes, async (span) => {
       if (!known) throw new BrowserctlError('not_found', `unknown tool ${name}`);
-      if (connection.session) this.#options.sessions.touch(connection.session);
-      if (SESSION_TOOL_NAMES.has(name)) return this.#sessionTool(connection, name, args, signal);
-      const { session, worker } = this.#bound(connection);
+      const stateless = this.#options.tokens.isStateless(connection.client);
+      if (!stateless && connection.session) this.#options.sessions.touch(connection.session);
+      if (SESSION_TOOL_NAMES.has(name)) return this.#sessionTool(connection, name, args, signal, stateless, span);
+      const { session, worker, toolArgs } = this.#targetSession(connection, args, stateless, span);
       if (this.#options.runner.running(session)) throw new BrowserctlError('conflict', 'a task run drives this session; browser tools wait until it ends');
       if (session.takeover) throw new BrowserctlError('conflict', 'an operator has taken over this session; wait until control is released');
       const sessionSecrets = this.#secrets.getMap(session.id);
-      const forwarded = substituteBrowserToolArgs(name, args, sessionSecrets);
+      const forwarded = substituteBrowserToolArgs(name, toolArgs, sessionSecrets);
       const readSessionFile = async (filename: string) => (await getFile(session, filename, this.#options.path)).content;
       const raw = await worker.call(name, forwarded);
       const withSnapshot = await inlineActionSnapshot(name, raw, readSessionFile);
@@ -622,24 +727,68 @@ export class McpEndpoint {
     }).catch(refusal);
   }
 
+  #closedReasonError(reason: CloseReason | undefined): BrowserctlError {
+    switch (reason) {
+      case 'idle':
+        return new BrowserctlError('invalid_request', 'previous session closed after the idle timeout; call session_open again (and re-allow any loopback ports)');
+      case 'lifetime':
+        return new BrowserctlError('invalid_request', 'previous session reached its maximum lifetime; call session_open again (and re-allow any loopback ports)');
+      case 'lease_lost':
+      case 'browser_exited':
+        return new BrowserctlError('invalid_request', 'previous session disconnected; call session_open again');
+      default:
+        return new BrowserctlError('invalid_request', 'no session is bound; call session_open first');
+    }
+  }
+
   #bound(connection: Connection): { session: Session; worker: PlaywrightWorker } {
     if (!connection.session || !connection.worker) {
-      switch (connection.lastCloseReason) {
-        case 'idle':
-          throw new BrowserctlError('invalid_request', 'previous session closed after the idle timeout; call session_open again (and re-allow any loopback ports)');
-        case 'lifetime':
-          throw new BrowserctlError('invalid_request', 'previous session reached its maximum lifetime; call session_open again (and re-allow any loopback ports)');
-        case 'lease_lost':
-        case 'browser_exited':
-          throw new BrowserctlError('invalid_request', 'previous session disconnected; call session_open again');
-        default:
-          throw new BrowserctlError('invalid_request', 'no session is bound; call session_open first');
-      }
+      throw this.#closedReasonError(connection.lastCloseReason);
     }
     return { session: connection.session, worker: connection.worker };
   }
 
-  async #sessionTool(connection: Connection, name: string, args: Record<string, unknown>, signal: AbortSignal): Promise<CallToolResult> {
+  #targetSession(
+    connection: Connection,
+    args: Record<string, unknown>,
+    stateless: boolean,
+    span: Span,
+  ): { session: Session; worker: PlaywrightWorker; toolArgs: Record<string, unknown> } {
+    if (!stateless) {
+      const { session, worker } = this.#bound(connection);
+      return { session, worker, toolArgs: args };
+    }
+    const { session_id: rawId, ...toolArgs } = args;
+    if (rawId === undefined) {
+      throw new BrowserctlError('invalid_request', 'session_id is required; pass the id returned by session_open');
+    }
+    if (typeof rawId !== 'string' || !sessionIdPattern.test(rawId)) {
+      throw new BrowserctlError('invalid_request', 'session_id must be a valid session ID');
+    }
+    const entry = this.#detached.get(rawId);
+    if (!entry || entry.session.client !== connection.client) {
+      const recent = this.#recentCloses.get(rawId);
+      if (recent && recent.client === connection.client && ['idle', 'lifetime', 'lease_lost', 'browser_exited'].includes(recent.reason)) {
+        throw this.#closedReasonError(recent.reason);
+      }
+      throw new BrowserctlError('not_found', `no live session ${rawId}; call session_open first`);
+    }
+    span.setAttribute('browserctl.session.id', entry.session.id);
+    this.#options.sessions.touch(entry.session);
+    return { session: entry.session, worker: entry.worker, toolArgs };
+  }
+
+  #recordRecentClose(id: string, client: string, reason: CloseReason): void {
+    this.#recentCloses.delete(id);
+    this.#recentCloses.set(id, { client, reason, closedAt: Date.now() });
+    while (this.#recentCloses.size > MAX_RECENT_CLOSES) {
+      const oldest = this.#recentCloses.keys().next().value;
+      if (oldest === undefined) break;
+      this.#recentCloses.delete(oldest);
+    }
+  }
+
+  async #sessionTool(connection: Connection, name: string, args: Record<string, unknown>, signal: AbortSignal, stateless: boolean, span: Span): Promise<CallToolResult> {
     const { sessions, profiles, providers, tasks, runner, audit, path } = this.#options;
     switch (name) {
       case 'profiles_list':
@@ -718,7 +867,8 @@ export class McpEndpoint {
           throw new BrowserctlError('unauthorized', 'this client cannot allow loopback ports');
         }
         try {
-          const session = await this.#open(connection, source, signal, waitSeconds * 1000);
+          const session = await this.#open(connection, source, signal, waitSeconds * 1000, stateless);
+          span.setAttribute('browserctl.session.id', session.id);
           if (loopbackPorts.length > 0) {
             try {
               if (!session.loopbackProxy) {
@@ -742,39 +892,69 @@ export class McpEndpoint {
         }
       }
       case 'session_close': {
-        const { session } = this.#bound(connection);
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        if (stateless && Object.keys(toolArgs).length !== 0) {
+          throw new BrowserctlError('invalid_request', 'session_close accepts only session_id');
+        }
         await sessions.close(session, 'closed');
         return text({ closed: session.id });
       }
-      case 'session_status':
-        return text(connection.session
-          ? this.#describe(connection.session)
-          : { bound: false, ...(connection.lastCloseReason && { previous_close_reason: connection.lastCloseReason }) });
+      case 'session_status': {
+        if (!stateless) {
+          return text(connection.session
+            ? this.#describe(connection.session)
+            : { bound: false, ...(connection.lastCloseReason && { previous_close_reason: connection.lastCloseReason }) });
+        }
+        const { session_id: rawId, ...toolArgs } = args;
+        if (Object.keys(toolArgs).length !== 0) {
+          throw new BrowserctlError('invalid_request', 'session_status accepts only optional session_id');
+        }
+        if (rawId === undefined) {
+          const owned = [...this.#detached.values()]
+            .filter((entry) => entry.session.client === connection.client)
+            .map((entry) => this.#describe(entry.session));
+          return text({ sessions: owned });
+        }
+        if (typeof rawId !== 'string' || !sessionIdPattern.test(rawId)) {
+          throw new BrowserctlError('invalid_request', 'session_id must be a valid session ID');
+        }
+        const entry = this.#detached.get(rawId);
+        if (entry && entry.session.client === connection.client) {
+          span.setAttribute('browserctl.session.id', entry.session.id);
+          sessions.touch(entry.session);
+          return text(this.#describe(entry.session));
+        }
+        const recent = this.#recentCloses.get(rawId);
+        if (recent && recent.client === connection.client) {
+          return text({ bound: false, id: rawId, previous_close_reason: recent.reason });
+        }
+        return text({ bound: false });
+      }
       case 'session_file_put': {
-        const { session } = this.#bound(connection);
-        const written = await putFile(session, args.name, args.content_base64, path);
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        const written = await putFile(session, toolArgs.name, toolArgs.content_base64, path);
         await audit.record(connection.client, 'session.file_put', session.id, { path: written.path, bytes: written.bytes });
         return text(written);
       }
       case 'session_file_get': {
-        const { session } = this.#bound(connection);
-        const file = await getFile(session, args.name, path);
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        const file = await getFile(session, toolArgs.name, path);
         await audit.record(connection.client, 'session.file_get', session.id, { path: file.path, bytes: file.content.length });
         return text({ path: file.path, bytes: file.content.length, content_base64: file.content.toString('base64') });
       }
       case 'session_secret_prepare': {
-        const { session } = this.#bound(connection);
-        if (Object.keys(args).some((key) => !['name', 'format', 'trim_newline'].includes(key))) {
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        if (Object.keys(toolArgs).some((key) => !['name', 'format', 'trim_newline'].includes(key))) {
           throw new BrowserctlError('invalid_request', 'session_secret_prepare accepts only name, format, and trim_newline');
         }
-        const format = (args.format ?? 'value') as SecretUploadFormat;
+        const format = (toolArgs.format ?? 'value') as SecretUploadFormat;
         if (format !== 'value' && format !== 'env') throw new BrowserctlError('invalid_request', 'format must be value or env');
-        const trimNewline = args.trim_newline === undefined ? true : args.trim_newline;
+        const trimNewline = toolArgs.trim_newline === undefined ? true : toolArgs.trim_newline;
         if (typeof trimNewline !== 'boolean') throw new BrowserctlError('invalid_request', 'trim_newline must be a boolean');
-        if (args.name !== undefined && typeof args.name !== 'string') throw new BrowserctlError('invalid_request', 'name must be a string');
+        if (toolArgs.name !== undefined && typeof toolArgs.name !== 'string') throw new BrowserctlError('invalid_request', 'name must be a string');
         const { capability } = this.#secrets.prepareUpload(session.id, connection.client, {
           format,
-          ...(args.name !== undefined && { name: args.name }),
+          ...(toolArgs.name !== undefined && { name: toolArgs.name }),
           trimNewline,
         });
         const uploadPath = `/session-secrets/${capability}`;
@@ -784,21 +964,24 @@ export class McpEndpoint {
           path: uploadPath,
           method: 'PUT',
           format,
-          ...(args.name !== undefined && { name: args.name }),
+          ...(toolArgs.name !== undefined && { name: toolArgs.name }),
           expires_in_seconds: UPLOAD_TTL_MS / 1000,
         });
       }
       case 'session_secrets_list': {
-        const { session } = this.#bound(connection);
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        if (stateless && Object.keys(toolArgs).length !== 0) {
+          throw new BrowserctlError('invalid_request', 'session_secrets_list accepts only session_id');
+        }
         return text({ secrets: this.#secrets.list(session.id) });
       }
       case 'session_secrets_clear': {
-        const { session } = this.#bound(connection);
-        if (Object.keys(args).some((key) => key !== 'name')) {
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        if (Object.keys(toolArgs).some((key) => key !== 'name')) {
           throw new BrowserctlError('invalid_request', 'session_secrets_clear accepts only name');
         }
-        if (args.name !== undefined && typeof args.name !== 'string') throw new BrowserctlError('invalid_request', 'name must be a string');
-        const cleared = this.#secrets.clear(session.id, args.name);
+        if (toolArgs.name !== undefined && typeof toolArgs.name !== 'string') throw new BrowserctlError('invalid_request', 'name must be a string');
+        const cleared = this.#secrets.clear(session.id, toolArgs.name);
         if (cleared.length > 0) {
           await audit.record(connection.client, 'session.secret_clear', session.id, { count: cleared.length, names: cleared.join(',') });
         }
@@ -808,23 +991,25 @@ export class McpEndpoint {
         if (!this.#options.tokens.canAccessLoopback(connection.client)) {
           throw new BrowserctlError('unauthorized', 'this client cannot allow loopback ports');
         }
-        const { session } = this.#bound(connection);
-        if (Object.keys(args).some((key) => key !== 'port')) {
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        if (Object.keys(toolArgs).some((key) => key !== 'port')) {
           throw new BrowserctlError('invalid_request', 'session_loopback_allow accepts only port');
         }
-        if (typeof args.port !== 'number' || !Number.isSafeInteger(args.port) || args.port < 1 || args.port > 65535) {
+        if (typeof toolArgs.port !== 'number' || !Number.isSafeInteger(toolArgs.port) || toolArgs.port < 1 || toolArgs.port > 65535) {
           throw new BrowserctlError('invalid_request', 'port must be an integer between 1 and 65535');
         }
         if (!session.loopbackProxy) {
           throw new BrowserctlError('invalid_request', 'loopback proxying is not enabled for this session');
         }
-        const allowed = session.loopbackProxy.allow(args.port);
-        await audit.record(connection.client, 'session.loopback_allow', session.id, { port: args.port });
+        const allowed = session.loopbackProxy.allow(toolArgs.port);
+        await audit.record(connection.client, 'session.loopback_allow', session.id, { port: toolArgs.port });
         return text({ allowed, hosts: [...session.loopbackProxy.hosts] });
       }
       case 'session_loopback_list': {
-        const { session } = this.#bound(connection);
-        if (Object.keys(args).length !== 0) throw new BrowserctlError('invalid_request', 'session_loopback_list takes no arguments');
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        if (Object.keys(toolArgs).length !== 0) {
+          throw new BrowserctlError('invalid_request', stateless ? 'session_loopback_list accepts only session_id' : 'session_loopback_list takes no arguments');
+        }
         return text({
           enabled: session.loopbackProxy !== undefined,
           allowed: session.loopbackProxy ? session.loopbackProxy.list() : [],
@@ -832,15 +1017,15 @@ export class McpEndpoint {
         });
       }
       case 'session_loopback_clear': {
-        const { session } = this.#bound(connection);
-        if (Object.keys(args).some((key) => key !== 'port')) {
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
+        if (Object.keys(toolArgs).some((key) => key !== 'port')) {
           throw new BrowserctlError('invalid_request', 'session_loopback_clear accepts only port');
         }
-        if (args.port !== undefined && (typeof args.port !== 'number' || !Number.isSafeInteger(args.port) || args.port < 1 || args.port > 65535)) {
+        if (toolArgs.port !== undefined && (typeof toolArgs.port !== 'number' || !Number.isSafeInteger(toolArgs.port) || toolArgs.port < 1 || toolArgs.port > 65535)) {
           throw new BrowserctlError('invalid_request', 'port must be an integer between 1 and 65535');
         }
         if (!session.loopbackProxy) return text({ cleared: [], allowed: [] });
-        const cleared = session.loopbackProxy.revoke(args.port);
+        const cleared = session.loopbackProxy.revoke(toolArgs.port);
         if (cleared.length > 0) {
           await audit.record(connection.client, 'session.loopback_clear', session.id, { count: cleared.length, ports: cleared.join(',') });
         }
@@ -858,9 +1043,9 @@ export class McpEndpoint {
         return text({ name: args.name, revision: revision.id, sha256: revision.sha256 });
       }
       case 'task_run': {
-        const { session } = this.#bound(connection);
+        const { session, toolArgs } = this.#targetSession(connection, args, stateless, span);
         if (isExistingBrowser(session.source)) throw new BrowserctlError('invalid_request', 'tasks cannot drive an existing browser attachment');
-        const result = await runner.run(session, connection.client, String(args.name), optionalRevision(args.revision), args.input ?? {});
+        const result = await runner.run(session, connection.client, String(toolArgs.name), optionalRevision(toolArgs.revision), toolArgs.input ?? {});
         return text({
           run: result.run,
           task: result.task,
@@ -877,9 +1062,11 @@ export class McpEndpoint {
     }
   }
 
-  async #open(connection: Connection, source: Source, signal: AbortSignal, queueTimeoutMs: number): Promise<Session> {
-    if (connection.session || connection.opening) throw new BrowserctlError('conflict', 'a session is already bound; call session_close first');
-    connection.opening = true;
+  async #open(connection: Connection, source: Source, signal: AbortSignal, queueTimeoutMs: number, stateless: boolean): Promise<Session> {
+    if (!stateless && (connection.session || connection.opening)) {
+      throw new BrowserctlError('conflict', 'a session is already bound; call session_close first');
+    }
+    if (!stateless) connection.opening = true;
     const { sessions } = this.#options;
     try {
       const existing = isExistingBrowser(source);
@@ -907,12 +1094,16 @@ export class McpEndpoint {
         await sessions.close(session, 'closed');
         throw new BrowserctlError('browser_failed', 'the session closed while it opened');
       }
-      connection.session = session;
-      connection.worker = worker;
-      connection.lastCloseReason = undefined;
+      if (stateless) {
+        this.#detached.set(session.id, { session, worker });
+      } else {
+        connection.session = session;
+        connection.worker = worker;
+        connection.lastCloseReason = undefined;
+      }
       return session;
     } finally {
-      connection.opening = false;
+      if (!stateless) connection.opening = false;
     }
   }
 

@@ -270,6 +270,14 @@ export class BrowserctlServer {
       await this.audit.record(ADMIN_CLIENT, 'token.path_auth', client, { allowed: args.allowed });
       return { name: client, allowed: args.allowed };
     });
+    this.admin.handle('tokens.stateless', async (args) => {
+      const client = name(args);
+      if (typeof args.allowed !== 'boolean') throw new BrowserctlError('invalid_request', 'allowed must be true or false');
+      await this.tokens.setStateless(client, args.allowed);
+      if (!args.allowed) await this.mcp.closeDetachedClient(client);
+      await this.audit.record(ADMIN_CLIENT, 'token.stateless', client, { allowed: args.allowed });
+      return { name: client, allowed: args.allowed };
+    });
     this.admin.handle('tokens.revoke', async (args) => {
       const client = name(args);
       await this.tokens.revoke(client);
