@@ -24,6 +24,28 @@ Clients granted session-management access can list and close any live session
 across the server while still binding at most one session to their own
 connection.
 
+### Stateless clients
+
+For MCP clients that open and close a fresh MCP session on every tool call, an
+operator can opt a named client into stateless mode with
+`browserctl admin tokens stateless <name> allow`. In stateless mode:
+
+- `session_open` opens a detached browser session owned by the client token and
+  returns its `id`. Closing the MCP connection (`DELETE /mcp`) leaves the
+  browser session alive until `session_close`, `sessions_close`, dashboard
+  close, token revocation, denying stateless mode, or the session idle/lifetime
+  timeout.
+- `tools/list` adds a required `session_id` parameter to every `browser_*` tool,
+  `session_close`, `session_file_*`, `session_secret_*`, `session_loopback_*`,
+  and `task_run`, and an optional `session_id` parameter to `session_status`.
+- Calling `session_status` without `session_id` lists all live detached sessions
+  owned by that client; calling it with `session_id` inspects that session or
+  reports its `previous_close_reason` after an idle timeout or disconnect.
+- A client may hold multiple concurrent detached sessions (up to provider
+  capacity) and can reach only sessions owned by its own token. Denying
+  stateless mode with `browserctl admin tokens stateless <name> deny` closes
+  that client's detached sessions.
+
 ## Session tools
 
 | Tool | Does |

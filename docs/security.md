@@ -16,7 +16,12 @@ admin command reaches the server through a Unix socket in the state
 directory that only the server's user can open.
 
 An agent's MCP connection binds at most one session and by default reaches only
-the session it opened. Clients explicitly granted session-management access via
+the session it opened. Clients opted into stateless mode via
+`browserctl admin tokens stateless <name> allow` own detached sessions addressed
+by `session_id` and can inspect, drive, or close only sessions opened by their
+own token; unknown and other clients' session IDs receive the same `not_found`
+response, and revoking the token or denying stateless mode closes those detached
+sessions at once. Clients explicitly granted session-management access via
 `browserctl admin tokens sessions <name> allow` can list and close any live
 session across the server, without gaining access to another session's
 capability URL, browser tools, or page content. Session workers and task runs
