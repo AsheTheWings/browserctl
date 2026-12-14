@@ -7,7 +7,11 @@ How do agents drive browsers through browserctl?
 Agents connect to `/mcp` over MCP's streamable HTTP transport and send their
 client token as `Authorization: Bearer <token>`. A missing, wrong, or revoked
 token is refused, and revoking a token closes that client's MCP connections
-and the session they opened.
+and the session they opened. For MCP clients that cannot send `Authorization`
+headers, an operator can opt a named client into path authentication with
+`browserctl admin tokens path-auth <name> allow` so it can connect to
+`/mcp/<token>` without headers; unknown, revoked, malformed, or non-opted-in
+path tokens answer `404` with `Cache-Control: no-store`.
 
 Each MCP connection binds at most one browser session, and tool descriptions
 carry the guidance for session reuse, operator takeover, loopback access,

@@ -12,6 +12,7 @@ export interface ClientRecord {
   profileNotes?: true;
   manageSessions?: true;
   loopback?: true;
+  pathAuth?: true;
 }
 
 interface TokenFile {
@@ -50,7 +51,8 @@ export class TokenStore {
       typeof client === 'object' && client !== null && typeof client.name === 'string' && /^[0-9a-f]{64}$/.test(String(client.sha256)) &&
       typeof client.createdAt === 'string' && (client.profileNotes === undefined || client.profileNotes === true) &&
       (client.manageSessions === undefined || client.manageSessions === true) &&
-      (client.loopback === undefined || client.loopback === true);
+      (client.loopback === undefined || client.loopback === true) &&
+      (client.pathAuth === undefined || client.pathAuth === true);
     const nameable = (client: ClientRecord) => CLIENT_NAME.test(client.name) && !RESERVED_NAMES.has(client.name);
     if (
       !Array.isArray(clients) ||
@@ -135,6 +137,23 @@ export class TokenStore {
     });
   }
 
+  canAuthenticateByPath(name: string): boolean {
+    return this.#clients.some((client) => client.name === name && client.pathAuth === true);
+  }
+
+  setPathAuth(name: string, allowed: boolean): Promise<void> {
+    return this.#serializer.run(async () => {
+      if (!this.has(name)) throw new BrowserctlError('not_found', `no client ${name}`);
+      const clients = this.#clients.map((client) => {
+        if (client.name !== name) return client;
+        const { pathAuth: _pathAuth, ...identity } = client;
+        return { ...identity, ...(allowed && { pathAuth: true as const }) };
+      });
+      await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
+      this.#clients = clients;
+    });
+  }
+
   /** Revoke a client's token; its connections and dashboard sessions close through the revocation listeners. */
   revoke(name: string): Promise<void> {
     return this.#serializer.run(async () => {
@@ -160,10 +179,29 @@ export class TokenStore {
     }
     return match;
   }
+
+  /** The client a path-embedded token belongs to, only when that client allows path authentication. */
+  authenticatePath(token: string | undefined): string | undefined {
+    if (!token) return undefined;
+    const presented = hashToken(token);
+    let match: string | undefined;
+    for (const client of this.#clients) {
+      if (timingSafeEqual(presented, Buffer.from(client.sha256, 'hex')) && client.pathAuth === true && match === undefined) {
+        match = client.name;
+      }
+    }
+    return match;
+  }
 }
 
 /** The bearer token of an Authorization header, if it has one. */
 export function bearerToken(header: string | undefined): string | undefined {
   const match = /^Bearer ([A-Za-z0-9_-]{1,200})$/.exec(header ?? '');
+  return match?.[1];
+}
+
+/** The token segment of a /mcp/<token> path, if well-formed. */
+export function pathToken(pathname: string): string | undefined {
+  const match = /^\/mcp\/([A-Za-z0-9_-]{1,200})$/.exec(pathname);
   return match?.[1];
 }
