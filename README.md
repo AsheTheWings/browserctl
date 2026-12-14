@@ -77,7 +77,10 @@ server's user can open.
 ## Agent MCP
 
 Agents connect to `/mcp` over MCP's streamable HTTP transport and send their
-client token as `Authorization: Bearer <token>`. Each MCP connection binds at
+client token as `Authorization: Bearer <token>`. Clients that cannot send custom
+headers can be granted opt-in path authentication with
+`node bin/browserctl.ts admin tokens path-auth <name> allow` and connect to
+`/mcp/<token>`. Each MCP connection binds at
 most one browser session, reaches only the sessions it opened, and lists
 Playwright's browser tools for the bound session beside browserctl's session
 and task tools. It serves the task contract and e2e guides as MCP resources.

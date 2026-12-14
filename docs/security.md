@@ -7,7 +7,11 @@ deployer confine?
 
 A client is named and holds one token. The server stores only the token's
 SHA-256 hash, in the state directory, and revoking it closes that client's
-MCP connections and browser sessions at once. The
+MCP connections and browser sessions at once. Clients granted opt-in path
+authentication via `browserctl admin tokens path-auth <name> allow` may also
+present their token at `/mcp/<token>`; all other tokens are refused with `404`
+on `/mcp/<token>`, and operators must keep HTTP access logging disabled on
+`/mcp/` paths. The
 admin command reaches the server through a Unix socket in the state
 directory that only the server's user can open.
 

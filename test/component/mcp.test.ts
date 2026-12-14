@@ -73,6 +73,74 @@ describe('agent MCP endpoint', () => {
     await first.close();
   });
 
+  it('authenticates /mcp/<token> only when path-auth is granted and isolates sessions', async () => {
+    const postPath = (path: string, headers: Record<string, string> = {}, body = initialize) =>
+      fetch(`http://127.0.0.1:${server.port}${path}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...headers },
+        body,
+      });
+
+    // Bearer-only tokens, unknown tokens, and malformed paths answer 404 with no-store.
+    for (const path of [`/mcp/${token}`, '/mcp/bctl_unknown', '/mcp/', `/mcp/${token}/extra`]) {
+      const refused = await postPath(path);
+      assert.equal(refused.status, 404, path);
+      assert.equal(refused.headers.get('cache-control'), 'no-store');
+      assert.equal(refused.headers.get('www-authenticate'), null);
+    }
+
+    const pathClientToken = await server.tokens.create('agent-path');
+    assert.equal((await postPath(`/mcp/${pathClientToken}`)).status, 404);
+    await server.tokens.setPathAuth('agent-path', true);
+
+    const accepted = await postPath(`/mcp/${pathClientToken}`);
+    assert.equal(accepted.status, 200);
+    const pathSessionId = accepted.headers.get('mcp-session-id');
+    assert.ok(pathSessionId);
+
+    const listResponse = await postPath(
+      `/mcp/${pathClientToken}`,
+      { 'mcp-session-id': pathSessionId },
+      JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
+    );
+    assert.equal(listResponse.status, 200);
+    assert.match(await listResponse.text(), /session_open/);
+
+    // Bearer client cannot use path-auth client's session id and vice versa.
+    const crossBearer = await post(
+      server.port,
+      { authorization: `Bearer ${token}`, 'mcp-session-id': pathSessionId },
+      JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/list' }),
+    );
+    assert.equal(crossBearer.status, 404);
+
+    const bearerClient = await mcpClient(server.port, token);
+    try {
+      const crossPath = await postPath(
+        `/mcp/${pathClientToken}`,
+        { 'mcp-session-id': bearerClient.transport.sessionId! },
+        JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/list' }),
+      );
+      assert.equal(crossPath.status, 404);
+    } finally {
+      await bearerClient.close();
+    }
+
+    // Denying path-auth blocks /mcp/<token> immediately without revoking Bearer auth.
+    await server.tokens.setPathAuth('agent-path', false);
+    assert.equal((await postPath(`/mcp/${pathClientToken}`)).status, 404);
+    assert.equal((await post(server.port, { authorization: `Bearer ${pathClientToken}` })).status, 200);
+
+    // Revoking closes path-auth access as well.
+    await server.tokens.setPathAuth('agent-path', true);
+    await server.tokens.revoke('agent-path');
+    assert.equal((await postPath(`/mcp/${pathClientToken}`)).status, 404);
+
+    const recorded = await telemetry.collect();
+    assertCataloged(recorded);
+    assert.ok(!JSON.stringify(recorded).includes(pathClientToken));
+  });
+
   it('lists the session tools and allowlisted Playwright tools with self-contained descriptions, without the unsafe ones', async () => {
     const client = await mcpClient(server.port, token);
     try {

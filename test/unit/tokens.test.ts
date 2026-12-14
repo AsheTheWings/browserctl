@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { bearerToken, hashToken } from '../../src/auth/tokens.ts';
+import { bearerToken, hashToken, pathToken } from '../../src/auth/tokens.ts';
 import { parseCapacity } from '../../src/providers/sources.ts';
 import { parseHeaders, serviceVersion } from '../../src/telemetry/sdk.ts';
 
@@ -14,6 +14,15 @@ describe('token helpers', () => {
     assert.equal(bearerToken('bearer x'), undefined);
     assert.equal(bearerToken('Bearer a b'), undefined);
     assert.equal(bearerToken(undefined), undefined);
+  });
+
+  it('takes only a well-formed /mcp/<token> path segment', () => {
+    assert.equal(pathToken('/mcp/bctl_abc-_9'), 'bctl_abc-_9');
+    assert.equal(pathToken('/mcp'), undefined);
+    assert.equal(pathToken('/mcp/'), undefined);
+    assert.equal(pathToken('/mcp/bctl_abc/extra'), undefined);
+    assert.equal(pathToken('/mcp/bad%20token'), undefined);
+    assert.equal(pathToken('/other/bctl_abc'), undefined);
   });
 });
 

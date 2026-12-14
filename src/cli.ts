@@ -18,6 +18,7 @@ const USAGE = `usage:
   browserctl admin tokens notes <name> allow|deny
   browserctl admin tokens sessions <name> allow|deny
   browserctl admin tokens loopback <name> allow|deny
+  browserctl admin tokens path-auth <name> allow|deny
   browserctl admin sessions list
   browserctl admin sessions close <id> [--force]
   browserctl admin sessions check
@@ -104,6 +105,9 @@ function parseAdmin(argv: string[]): AdminCommand | undefined {
   }
   if (group === 'tokens' && action === 'loopback' && name && extra.length === 1 && (extra[0] === 'allow' || extra[0] === 'deny')) {
     return { key: 'tokens.loopback', args: { name, allowed: extra[0] === 'allow' }, print: (_result, output) => output.out(`${name}: loopback access ${extra[0] === 'allow' ? 'allowed' : 'denied'}`) };
+  }
+  if (group === 'tokens' && action === 'path-auth' && name && extra.length === 1 && (extra[0] === 'allow' || extra[0] === 'deny')) {
+    return { key: 'tokens.path_auth', args: { name, allowed: extra[0] === 'allow' }, print: (_result, output) => output.out(`${name}: path auth ${extra[0] === 'allow' ? 'allowed' : 'denied'}`) };
   }
   if (group === 'sessions' && action === 'list' && name === undefined) {
     return {
