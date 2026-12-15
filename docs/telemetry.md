@@ -46,6 +46,11 @@ recorded.
 A page selected for the screencast emits a
 `browserctl.screencast.tab_selected` log record with the session ID and
 the reported visibility, either `visible` or `unknown`.
+A failed `browserctl.provider.attach` span records `browserctl.attach.reason`
+(the provider's cataloged refusal code, `canceled`, `approval_timeout`,
+`connection_failed`, or `other`) and, when the provider sent an HTTP refusal,
+`http.response.status_code`. Unrecognized refusal response bodies are mapped
+to `other` and are not recorded.
 
 ## Export
 

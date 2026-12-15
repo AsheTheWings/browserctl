@@ -231,7 +231,10 @@ export class Providers {
         throw new BrowserctlError('invalid_request', `provider ${name} only accepts an explicit existing source`);
       }
       const target = await inSpan('browserctl.provider.attach', { 'browserctl.provider': name },
-        () => attach.open(session.client, signal));
+        (span) => attach.open(session.client, signal, ({ status, reason }) => {
+          if (status !== undefined) span.setAttribute('http.response.status_code', status);
+          span.setAttribute('browserctl.attach.reason', reason);
+        }));
       void target.lost.then(() => this.#options.onLeaseLost(session));
       return { target, browser: { cdp: undefined, pid: undefined, exit: async () => false, stop: () => target.stop() } };
     }

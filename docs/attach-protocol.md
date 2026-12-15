@@ -17,7 +17,9 @@ Browserctl sends the bearer token on both requests:
 - Upgrade `GET /v1/attach/existing` to WebSocket with the authenticated
   client name in `X-Browserctl-Client`. The provider waits for approval
   before returning HTTP 101. HTTP 401 indicates a rejected broker
-  credential, 403 refusal, 408 expiry, and 409 a busy provider.
+  credential, 403 refusal, 408 expiry, and 409 a busy provider. Failed
+  upgrades may include a small JSON `{"error":"<code>"}` body with a stable
+  refusal reason code for diagnostics.
 
 Once approved, the socket carries text CDP frames for one worker.
 Browserctl does not follow redirects, send a browser-close command, or

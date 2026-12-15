@@ -1,3 +1,4 @@
+import type { IncomingMessage } from 'node:http';
 import { WebSocket } from 'ws';
 import type { RelayTarget } from '../browser/relay.ts';
 import { readProtectedFile } from '../config/config.ts';
@@ -8,6 +9,38 @@ import { parseCapacity, type ProviderCapacity } from './sources.ts';
 const PROTOCOL = 'browserctl.existing-browser.v1';
 const APPROVAL_TIMEOUT_MS = 105_000;
 const MAX_BYTES = 32 * 1024 * 1024;
+const MAX_REFUSAL_BYTES = 1024;
+const REFUSAL_BODY_TIMEOUT_MS = 1000;
+
+const PROVIDER_REASONS = [
+  'broker_auth_required',
+  'unknown_route',
+  'invalid_attach_request',
+  'workstation_busy',
+  'invalid_chrome_debugging_marker',
+  'chrome_debugging_not_available',
+  'chrome_approval_mode_required',
+  'chrome_listener_unverified',
+  'chrome_port_forwarded',
+  'chrome_consent_denied',
+  'chrome_connection_failed',
+  'operator_disconnected',
+  'provider_stopped',
+] as const;
+
+const PROVIDER_REASON_SET = new Set<string>(PROVIDER_REASONS);
+
+export type AttachFailureReason =
+  | (typeof PROVIDER_REASONS)[number]
+  | 'canceled'
+  | 'approval_timeout'
+  | 'connection_failed'
+  | 'other';
+
+export interface AttachFailure {
+  status?: number;
+  reason: AttachFailureReason;
+}
 
 export class AttachClient {
   readonly #provider: AttachProviderConfig;
@@ -45,8 +78,11 @@ export class AttachClient {
     }
   }
 
-  open(client: string, signal?: AbortSignal): Promise<ExistingTarget> {
-    if (signal?.aborted) return Promise.reject(canceled());
+  open(client: string, signal?: AbortSignal, onFailure?: (failure: AttachFailure) => void): Promise<ExistingTarget> {
+    if (signal?.aborted) {
+      onFailure?.({ reason: 'canceled' });
+      return Promise.reject(canceled());
+    }
     const url = new URL('/v1/attach/existing', this.#provider.attachUrl);
     url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const headers = { ...this.#headers(), 'X-Browserctl-Client': client };
@@ -55,34 +91,104 @@ export class AttachClient {
         headers, maxPayload: MAX_BYTES,
         perMessageDeflate: false, followRedirects: false,
       });
+      let settled = false;
+      let refused = false;
+      let pendingResponse: IncomingMessage | undefined;
+      const cleanup = () => {
+        clearTimeout(timer);
+        removeAbort();
+      };
+      const fail = (error: BrowserctlError, failure: AttachFailure) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        onFailure?.(failure);
+        reject(error);
+      };
       const abort = () => {
-        reject(canceled());
+        pendingResponse?.destroy();
+        fail(canceled(), { reason: 'canceled' });
         upstream.terminate();
       };
       const removeAbort = () => signal?.removeEventListener('abort', abort);
       const timer = setTimeout(() => {
-        reject(refusal(408));
+        pendingResponse?.destroy();
+        fail(refusal(408), { reason: 'approval_timeout' });
         upstream.terminate();
       }, APPROVAL_TIMEOUT_MS);
       if (signal?.aborted) abort();
       else signal?.addEventListener('abort', abort, { once: true });
       upstream.once('open', () => {
-        clearTimeout(timer);
-        removeAbort();
+        if (settled) { upstream.terminate(); return; }
+        settled = true;
+        cleanup();
         resolve(new ExistingTarget(upstream));
       });
       upstream.once('close', () => {
-        clearTimeout(timer);
-        removeAbort();
-        reject(refusal(0));
+        if (refused) return;
+        fail(refusal(0), { reason: 'connection_failed' });
       });
-      upstream.on('error', () => reject(refusal(0)));
+      upstream.on('error', () => {
+        if (refused) return;
+        fail(refusal(0), { reason: 'connection_failed' });
+      });
       upstream.once('unexpected-response', (_request, response) => {
-        reject(refusal(response.statusCode ?? 0));
-        upstream.terminate();
+        if (settled) {
+          response.destroy();
+          upstream.terminate();
+          return;
+        }
+        refused = true;
+        pendingResponse = response;
+        const status = response.statusCode ?? 0;
+        void readRefusalReason(response).then((reason) => {
+          pendingResponse = undefined;
+          fail(refusal(status), { ...(status > 0 && { status }), reason });
+          upstream.terminate();
+        });
       });
     });
   }
+}
+
+function parseRefusalReason(body: string): AttachFailureReason {
+  try {
+    const parsed = JSON.parse(body) as { error?: unknown };
+    if (typeof parsed?.error === 'string' && PROVIDER_REASON_SET.has(parsed.error)) {
+      return parsed.error as AttachFailureReason;
+    }
+  } catch {
+    // Unparseable refusal bodies map to the bounded fallback reason.
+  }
+  return 'other';
+}
+
+function readRefusalReason(response: IncomingMessage): Promise<AttachFailureReason> {
+  return new Promise((resolve) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let done = false;
+    const finish = (reason?: AttachFailureReason) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      response.destroy();
+      resolve(reason ?? parseRefusalReason(Buffer.concat(chunks).toString('utf8')));
+    };
+    const timer = setTimeout(() => finish('other'), REFUSAL_BODY_TIMEOUT_MS).unref();
+    response.on('data', (chunk: Buffer | string) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      bytes += buf.length;
+      if (bytes > MAX_REFUSAL_BYTES) {
+        finish('other');
+        return;
+      }
+      chunks.push(buf);
+    });
+    response.once('end', () => finish());
+    response.once('close', () => finish());
+    response.once('error', () => finish('other'));
+  });
 }
 
 function canceled(): BrowserctlError {
