@@ -1,6 +1,6 @@
 {
   "schema_version": "opentelemetry.producer/signal-catalog/v1",
-  "catalog_version": 9,
+  "catalog_version": 10,
   "service_namespace": "browserctl",
   "service_names": ["browserctl-server", "browserctl-admin"],
   "catalog": {
@@ -55,9 +55,11 @@
       "browserctl.screencast.stage",
       "browserctl.screencast.rejection",
       "browserctl.provider",
+      "browserctl.attach.reason",
       "browserctl.lease.operation",
       "browserctl.task.run_status",
       "browserctl.check_result",
+      "http.response.status_code",
       "error.type"
     ],
     "metrics": [

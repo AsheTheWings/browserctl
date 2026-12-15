@@ -8,6 +8,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { Providers } from '../../src/providers/external.ts';
 import type { Session } from '../../src/sessions/manager.ts';
 import { runDirectory } from '../support/server.ts';
+import { assertCataloged, memoryTelemetry } from '../support/telemetry.ts';
 
 it('discovers only existing, relays one authenticated attachment, rejects Browser.close and detaches', { timeout: 10_000 }, async () => {
   const run = await runDirectory();
@@ -108,6 +109,111 @@ it('discovers only existing, relays one authenticated attachment, rejects Browse
     upstream.close();
     downstream.close();
     endpoint.close();
+    await run.remove();
+  }
+});
+
+it('records bounded refusal reason and HTTP status on failed attach spans', { timeout: 10_000 }, async () => {
+  const run = await runDirectory();
+  const telemetry = memoryTelemetry();
+  const tokenFile = join(run.path, 'attach-token');
+  const token = 'B'.repeat(43);
+  const endpoint = createServer((_request, response) => {
+    response.end(JSON.stringify({ protocol: 'browserctl.existing-browser.v1', sources: ['existing'] }));
+  });
+  const signal = AbortSignal.timeout(8_000);
+  const sendRefusal = (socket: import('node:stream').Duplex, status: number, label: string, body: string) => {
+    socket.end(
+      `HTTP/1.1 ${status} ${label}\r\n` +
+      `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n` +
+      `Connection: close\r\n\r\n${body}`,
+    );
+  };
+  try {
+    endpoint.listen(0, '127.0.0.1');
+    await once(endpoint, 'listening', { signal });
+    await writeFile(tokenFile, token, { mode: 0o600 });
+    endpoint.on('upgrade', (request, socket) => {
+      switch (request.headers['x-browserctl-client']) {
+        case 'unverified':
+          sendRefusal(socket, 503, 'Service Unavailable', JSON.stringify({ error: 'chrome_listener_unverified' }));
+          return;
+        case 'denied':
+          sendRefusal(socket, 403, 'Forbidden', JSON.stringify({ error: 'chrome_consent_denied' }));
+          return;
+        case 'sensitive':
+          sendRefusal(socket, 503, 'Service Unavailable', JSON.stringify({ error: 'Bearer bctl_should_never_leak' }));
+          return;
+        case 'oversized':
+          sendRefusal(socket, 503, 'Service Unavailable', JSON.stringify({ error: 'x'.repeat(2048) }));
+          return;
+        case 'dropped':
+          socket.destroy();
+          return;
+        default:
+          sendRefusal(socket, 500, 'Internal Server Error', 'plain text');
+      }
+    });
+    const origin = `http://127.0.0.1:${(endpoint.address() as { port: number }).port}`;
+    const providers = new Providers([{ name: 'workstation', attachUrl: origin, tokenFile }], { onLeaseLost: () => undefined });
+    const base = {
+      source: { kind: 'provider', provider: 'workstation', browserSource: { type: 'existing' } },
+      purpose: 'agent',
+    } as const;
+
+    await assert.rejects(providers.opener({ ...base, client: 'unverified' } as Session), { errorClass: 'provider_error' });
+    await assert.rejects(providers.opener({ ...base, client: 'denied' } as Session), { errorClass: 'unauthorized' });
+    await assert.rejects(providers.opener({ ...base, client: 'sensitive' } as Session), { errorClass: 'provider_error' });
+    await assert.rejects(providers.opener({ ...base, client: 'oversized' } as Session), { errorClass: 'provider_error' });
+    await assert.rejects(providers.opener({ ...base, client: 'dropped' } as Session), { errorClass: 'provider_unreachable' });
+    const aborted = new AbortController();
+    aborted.abort();
+    await assert.rejects(providers.opener({ ...base, client: 'canceled' } as Session, aborted.signal), { errorClass: 'invalid_request' });
+
+    const signals = await telemetry.collect();
+    assertCataloged(signals);
+    const attachSpans = signals.spans
+      .filter((span) => span.name === 'browserctl.provider.attach')
+      .map((span) => span.attributes);
+    assert.deepEqual(attachSpans, [
+      {
+        'browserctl.provider': 'workstation',
+        'http.response.status_code': 503,
+        'browserctl.attach.reason': 'chrome_listener_unverified',
+        'error.type': 'provider_error',
+      },
+      {
+        'browserctl.provider': 'workstation',
+        'http.response.status_code': 403,
+        'browserctl.attach.reason': 'chrome_consent_denied',
+        'error.type': 'unauthorized',
+      },
+      {
+        'browserctl.provider': 'workstation',
+        'http.response.status_code': 503,
+        'browserctl.attach.reason': 'other',
+        'error.type': 'provider_error',
+      },
+      {
+        'browserctl.provider': 'workstation',
+        'http.response.status_code': 503,
+        'browserctl.attach.reason': 'other',
+        'error.type': 'provider_error',
+      },
+      {
+        'browserctl.provider': 'workstation',
+        'browserctl.attach.reason': 'connection_failed',
+        'error.type': 'provider_unreachable',
+      },
+      {
+        'browserctl.provider': 'workstation',
+        'browserctl.attach.reason': 'canceled',
+        'error.type': 'invalid_request',
+      },
+    ]);
+  } finally {
+    endpoint.close();
+    await telemetry.restore();
     await run.remove();
   }
 });
