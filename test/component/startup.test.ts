@@ -177,6 +177,17 @@ describe('server startup', () => {
     await server.stop();
     assert.deepEqual(await readdir(config.workDirectory), ['keep']);
   });
+
+  it('starts under a restrictive 0077 process umask using testConfig', async () => {
+    const previous = process.umask(0o077);
+    const server = new BrowserctlServer(testConfig(join(run.path, 'umask')));
+    try {
+      await server.start();
+    } finally {
+      await server.stop();
+      process.umask(previous);
+    }
+  });
 });
 
 function request(path: string, text: string): Promise<unknown> {

@@ -99,6 +99,7 @@ function run(step: string): number {
 function main(argv: string[]): number {
   const [selected, ...rest] = argv;
   if (!selected || rest.length > 0) return usage();
+  process.umask(0o022);
   const classes: readonly string[] = CLASSES;
   const steps = selected === 'component' ? ['dashboard-build', 'component']
     : GATES[selected] ?? (classes.includes(selected) || Object.hasOwn(BUILD_SCRIPTS, selected) ? [selected] : undefined);

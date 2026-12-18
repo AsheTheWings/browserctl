@@ -1,6 +1,6 @@
 // Run-owned server configuration and directories for in-process tests.
 
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, writeFileSync } from 'node:fs';
 import { chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +19,7 @@ export const DEVELOPMENT_PASSWORD = 'synthetic-development-password';
 export function testConfig(root: string, overrides: Partial<ServerConfig> = {}): ServerConfig {
   const clientSecretFile = join(root, 'github-client-secret');
   mkdirSync(root, { recursive: true });
+  chmodSync(root, 0o711);
   writeFileSync(clientSecretFile, GITHUB_SECRET, { mode: 0o600 });
   return {
     profile: 'production',
