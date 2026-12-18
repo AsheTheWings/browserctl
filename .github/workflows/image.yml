@@ -11,8 +11,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: image-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: image-${{ github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
 
 env:
   ORAS_URL: https://github.com/oras-project/oras/releases/download/v1.3.5/oras_1.3.5_linux_amd64.tar.gz
