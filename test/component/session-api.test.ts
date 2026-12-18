@@ -1,0 +1,518 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { join } from 'node:path';
+import { after, before, describe, it } from 'node:test';
+import { WebSocket } from 'ws';
+import { SessionApiEndpoint } from '../../src/api/sessions.ts';
+import { AuditLog } from '../../src/audit.ts';
+import { TokenStore } from '../../src/auth/tokens.ts';
+import { ManagedTarget, Relay } from '../../src/browser/relay.ts';
+import { BrowserctlError } from '../../src/errors.ts';
+import { ProfileStore } from '../../src/profiles/store.ts';
+import { Providers } from '../../src/providers/external.ts';
+import { HttpRouter } from '../../src/server/http.ts';
+import type { CloseReason, Session, SessionManager, Source } from '../../src/sessions/manager.ts';
+import { fakeBrowser, type FakeBrowser } from '../support/fake-cdp.ts';
+import { runDirectory } from '../support/server.ts';
+import { assertCataloged, memoryTelemetry, type MemoryTelemetry } from '../support/telemetry.ts';
+
+interface WsClient {
+  socket: WebSocket;
+  call(message: Record<string, unknown>): Promise<Record<string, unknown>>;
+  closed: Promise<number>;
+}
+
+async function connectWs(url: string): Promise<WsClient> {
+  const socket = new WebSocket(url);
+  const waiters = new Map<number, (reply: Record<string, unknown>) => void>();
+  socket.on('message', (raw) => {
+    const message = JSON.parse(raw.toString()) as Record<string, unknown>;
+    if (typeof message.id === 'number') {
+      const resolve = waiters.get(message.id);
+      if (resolve) {
+        waiters.delete(message.id);
+        resolve(message);
+      }
+    }
+  });
+  const closed = new Promise<number>((resolve) => socket.once('close', (code) => resolve(code)));
+  await new Promise<void>((resolve, reject) => {
+    socket.once('open', () => resolve());
+    socket.once('error', reject);
+  });
+  return {
+    socket,
+    closed,
+    call: (message) =>
+      new Promise((resolve) => {
+        waiters.set(message.id as number, resolve);
+        socket.send(JSON.stringify(message));
+      }),
+  };
+}
+
+describe('session CDP HTTP API (/v1/sessions)', () => {
+  let run: Awaited<ReturnType<typeof runDirectory>>;
+  let telemetry: MemoryTelemetry;
+  let router: HttpRouter;
+  let relay: Relay;
+  let tokens: TokenStore;
+  let audit: AuditLog;
+  let profiles: ProfileStore;
+  let providers: Providers;
+  let api: SessionApiEndpoint;
+  let port: number;
+  let base: string;
+
+  const liveSessions = new Map<string, Session>();
+  const browsers = new Map<string, FakeBrowser>();
+  const closeListeners: Array<(session: Session, reason: CloseReason) => void> = [];
+  let maxSlots = 4;
+  let onOpenHook: ((client: string, session: Session) => Promise<void> | void) | undefined;
+
+  function makeFakeSessions(targetRelay: Relay = relay): SessionManager {
+    const close = async (session: Session, reason: CloseReason) => {
+      if (session.state === 'closed') return;
+      session.state = 'closed';
+      session.registration?.revoke();
+      liveSessions.delete(session.id);
+      browsers.get(session.id)?.close();
+      browsers.delete(session.id);
+      for (const listener of closeListeners) listener(session, reason);
+    };
+    return {
+      list: () => [...liveSessions.values()],
+      get: (id: string) => liveSessions.get(id),
+      managedCapacity: () => ({
+        total: maxSlots,
+        used: liveSessions.size,
+        available: Math.max(0, maxSlots - liveSessions.size),
+        queued: 0,
+      }),
+      touch: (session: Session) => {
+        session.lastActivity = Date.now();
+      },
+      onClose: (listener: (session: Session, reason: CloseReason) => void) => {
+        closeListeners.push(listener);
+      },
+      open: async (client: string, source: Source) => {
+        if (source.kind === 'profile') await profiles.get(source.profile);
+        if (liveSessions.size >= maxSlots) {
+          throw new BrowserctlError('capacity', 'no managed browser slot is free');
+        }
+        const id = `s-${randomBytes(9).toString('base64url')}`;
+        const browser = fakeBrowser();
+        browsers.set(id, browser);
+        const allowedPorts = new Set<number>();
+        const session: Session = {
+          id,
+          client,
+          purpose: 'agent',
+          source,
+          createdAt: Date.now(),
+          lastActivity: Date.now(),
+          state: 'ready',
+          users: { index: 0, browserUid: 1000, sessionUid: 1001, gid: 1000 },
+          workspace: { root: run.path, profile: run.path, browserHome: run.path, browserTemp: run.path, sessionHome: run.path, files: run.path, uploads: run.path, downloads: run.path },
+          revision: source.kind === 'profile' ? '1' : undefined,
+          browser: { cdp: browser.cdp, pid: 123, exit: async () => true, stop: async () => browser.close() },
+          registration: undefined,
+          loopbackProxy: {
+            hosts: ['localhost'],
+            allow: (p: number) => {
+              allowedPorts.add(p);
+              return [...allowedPorts];
+            },
+            list: () => [...allowedPorts],
+            revoke: () => [],
+            close: async () => undefined,
+          } as any,
+          closers: [],
+          closed: Promise.resolve(),
+        };
+        session.registration = targetRelay.register(new ManagedTarget(browser.cdp), () => {
+          session.lastActivity = Date.now();
+        });
+        liveSessions.set(id, session);
+        if (onOpenHook) await onOpenHook(client, session);
+        return session;
+      },
+      close,
+      closeClient: async (client: string, reason: CloseReason) => {
+        await Promise.all([...liveSessions.values()].filter((s) => s.client === client).map((s) => close(s, reason)));
+      },
+    } as unknown as SessionManager;
+  }
+
+  let tokenA: string;
+  let tokenB: string;
+  let tokenNoCdp: string;
+
+  before(async () => {
+    telemetry = memoryTelemetry();
+    run = await runDirectory();
+    await mkdir(join(run.path, 'state'), { recursive: true });
+    tokens = new TokenStore(join(run.path, 'state'));
+    await tokens.load();
+    audit = new AuditLog(join(run.path, 'state'));
+    profiles = new ProfileStore(join(run.path, 'state'));
+    await profiles.create('x-reader', 'test');
+    providers = new Providers([], { onLeaseLost: () => undefined });
+    relay = new Relay('http://127.0.0.1:8790');
+    router = new HttpRouter();
+    const sessions = makeFakeSessions();
+    api = new SessionApiEndpoint({
+      tokens,
+      sessions,
+      profiles,
+      providers,
+      audit,
+      publicBaseUrl: 'http://127.0.0.1:8790',
+    });
+    tokens.onRevoked((client) => void sessions.closeClient(client, 'revoked'));
+    relay.mount(router);
+    api.mount(router);
+    port = await router.listen('127.0.0.1', 0);
+    base = `http://127.0.0.1:${port}`;
+
+    tokenA = await tokens.create('svc-a');
+    await tokens.setCdp('svc-a', true);
+    tokenB = await tokens.create('svc-b');
+    await tokens.setCdp('svc-b', true);
+    tokenNoCdp = await tokens.create('mcp-only');
+  });
+
+  after(async () => {
+    await router.close();
+    await run.remove();
+    await telemetry.restore();
+  });
+
+  it('rejects missing/invalid tokens with 401 and valid tokens without cdp permission with 403', async () => {
+    for (const headers of [{}, { authorization: 'Bearer bctl_wrong' }, { authorization: `Basic ${tokenA}` }] as Array<Record<string, string>>) {
+      const res = await fetch(`${base}/v1/sessions`, { headers });
+      assert.equal(res.status, 401);
+      assert.match(res.headers.get('www-authenticate') ?? '', /Bearer/);
+      assert.equal(((await res.json()) as { errorClass: string }).errorClass, 'unauthorized');
+    }
+
+    for (const [method, path, body] of [
+      ['GET', '/v1/sessions', undefined],
+      ['POST', '/v1/sessions', JSON.stringify({ ephemeral: true })],
+      ['GET', '/v1/sessions/s-123456789012', undefined],
+      ['DELETE', '/v1/sessions/s-123456789012', undefined],
+    ] as const) {
+      const res = await fetch(`${base}${path}`, {
+        method,
+        headers: { authorization: `Bearer ${tokenNoCdp}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+        ...(body ? { body } : {}),
+      });
+      assert.equal(res.status, 403, `${method} ${path}`);
+      assert.equal(((await res.json()) as { errorClass: string }).errorClass, 'unauthorized');
+    }
+  });
+
+  it('validates malformed bodies, parameters, paths, and methods', async () => {
+    const auth = { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' };
+
+    for (const badBody of ['not-json', '[]', 'null', '"str"', JSON.stringify({}), JSON.stringify({ profile: 'x-reader', ephemeral: true }), JSON.stringify({ ephemeral: true, wait_seconds: 61 }), JSON.stringify({ ephemeral: true, extra: 1 })]) {
+      const res = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: auth, body: badBody });
+      assert.equal(res.status, 400, badBody);
+    }
+
+    const oversized = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: auth, body: JSON.stringify({ profile: 'a'.repeat(20_000) }) });
+    assert.equal(oversized.status, 400);
+
+    const missingProfile = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: auth, body: JSON.stringify({ profile: 'missing' }) });
+    assert.equal(missingProfile.status, 404);
+
+    assert.equal((await fetch(`${base}/v1/sessions/not-a-session-id`, { headers: auth })).status, 400);
+    assert.equal((await fetch(`${base}/v1/sessions/not-a-session-id`, { method: 'DELETE', headers: auth })).status, 400);
+    assert.equal((await fetch(`${base}/v1/sessions/s-123456789012/extra`, { headers: auth })).status, 404);
+
+    const badCollectionMethod = await fetch(`${base}/v1/sessions`, { method: 'PUT', headers: auth });
+    assert.equal(badCollectionMethod.status, 405);
+    assert.equal(badCollectionMethod.headers.get('allow'), 'GET, POST');
+
+    const badItemMethod = await fetch(`${base}/v1/sessions/s-123456789012`, { method: 'POST', headers: auth });
+    assert.equal(badItemMethod.status, 405);
+    assert.equal(badItemMethod.headers.get('allow'), 'GET, DELETE');
+  });
+
+  it('enforces loopback permission on loopback_ports and returns 503 with capacity metadata when full', async () => {
+    const auth = { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' };
+    const denied = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: auth, body: JSON.stringify({ ephemeral: true, loopback_ports: [443] }) });
+    assert.equal(denied.status, 403);
+    assert.equal(liveSessions.size, 0);
+
+    await tokens.setLoopback('svc-a', true);
+    const allowed = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: auth, body: JSON.stringify({ ephemeral: true, loopback_ports: [443, 7430] }) });
+    assert.equal(allowed.status, 201);
+    const created = (await allowed.json()) as { id: string; loopback_allowed: number[] };
+    assert.deepEqual(created.loopback_allowed, [443, 7430]);
+
+    maxSlots = 1;
+    const full = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: auth, body: JSON.stringify({ ephemeral: true }) });
+    assert.equal(full.status, 503);
+    const fullBody = (await full.json()) as { error: string; errorClass: string; provider: string; capacity: { available: number } };
+    assert.equal(fullBody.error, 'capacity');
+    assert.equal(fullBody.errorClass, 'capacity');
+    assert.equal(fullBody.provider, 'managed');
+    assert.equal(fullBody.capacity.available, 0);
+    maxSlots = 4;
+
+    assert.equal((await fetch(`${base}/v1/sessions/${created.id}`, { method: 'DELETE', headers: auth })).status, 200);
+  });
+
+  it('opens a profile session, serves takeover-gated CDP, isolates clients, and revokes capability on close', async () => {
+    const authA = { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' };
+    const authB = { authorization: `Bearer ${tokenB}`, 'content-type': 'application/json' };
+
+    const openRes = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ profile: 'x-reader' }) });
+    assert.equal(openRes.status, 201);
+    const lease = (await openRes.json()) as {
+      id: string;
+      source: string;
+      profile: string;
+      revision: string;
+      provider: string;
+      takeover: boolean;
+      dashboard_url: string;
+      cdp_path: string;
+      cdp_url: string;
+      cdp_ws_url: string;
+    };
+    assert.match(lease.id, /^s-[A-Za-z0-9_-]{12}$/);
+    assert.equal(lease.source, 'profile');
+    assert.equal(lease.profile, 'x-reader');
+    assert.equal(lease.revision, '1');
+    assert.equal(lease.provider, 'managed');
+    assert.equal(lease.takeover, false);
+    assert.equal(lease.dashboard_url, 'http://127.0.0.1:8790/dashboard/');
+    assert.match(lease.cdp_path, /^\/cdp\/[A-Za-z0-9_-]{43}$/);
+    assert.equal(lease.cdp_url, `${base}${lease.cdp_path}`);
+    assert.equal(lease.cdp_ws_url, `ws://127.0.0.1:${port}${lease.cdp_path}/devtools/browser`);
+
+    // CDP /json/version and WebSocket work directly.
+    const ver = await fetch(`${lease.cdp_url}/json/version`);
+    assert.equal(ver.status, 200);
+    assert.equal(((await ver.json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl, lease.cdp_ws_url);
+    const ws = await connectWs(lease.cdp_ws_url);
+    const okReply = await ws.call({ id: 1, method: 'Test.hello' });
+    assert.equal((okReply.result as { echo: string }).echo, 'Test.hello');
+
+    // Client A lists and inspects its session; Client B cannot see, inspect, or delete it.
+    const listA = (await (await fetch(`${base}/v1/sessions`, { headers: authA })).json()) as { sessions: Array<{ id: string }> };
+    assert.deepEqual(listA.sessions.map((s) => s.id), [lease.id]);
+    const listB = (await (await fetch(`${base}/v1/sessions`, { headers: authB })).json()) as { sessions: Array<{ id: string }> };
+    assert.deepEqual(listB.sessions, []);
+    assert.equal((await fetch(`${base}/v1/sessions/${lease.id}`, { headers: authB })).status, 404);
+    assert.equal((await fetch(`${base}/v1/sessions/${lease.id}`, { method: 'DELETE', headers: authB })).status, 404);
+
+    // Operator takeover blocks CDP while GET /v1/sessions/:id reports takeover: true.
+    const session = liveSessions.get(lease.id)!;
+    session.takeover = { by: 'operator', credential: 'c', startedAt: Date.now(), vncSocket: '/tmp/v' };
+    const duringTakeover = (await (await fetch(`${base}/v1/sessions/${lease.id}`, { headers: authA })).json()) as { takeover: boolean };
+    assert.equal(duringTakeover.takeover, true);
+    assert.equal((await fetch(`${lease.cdp_url}/json/version`)).status, 409);
+    const blockedReply = await ws.call({ id: 2, method: 'Test.duringTakeover' });
+    assert.equal((blockedReply.error as { code: number }).code, -32000);
+
+    // Releasing takeover lets the open CDP socket resume cleanly.
+    session.takeover = undefined;
+    const afterTakeover = await ws.call({ id: 3, method: 'Test.afterTakeover' });
+    assert.equal((afterTakeover.result as { echo: string }).echo, 'Test.afterTakeover');
+
+    // Closing the session closes the CDP socket and revokes the capability URL.
+    const delRes = await fetch(`${base}/v1/sessions/${lease.id}`, { method: 'DELETE', headers: authA });
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(await delRes.json(), { closed: lease.id });
+    assert.equal(await ws.closed, 1001);
+    assert.equal((await fetch(`${lease.cdp_url}/json/version`)).status, 404);
+    assert.equal((await fetch(`${base}/v1/sessions/${lease.id}`, { headers: authA })).status, 404);
+
+    // Audit records and telemetry carry no token or CDP capability.
+    const capability = lease.cdp_path.slice('/cdp/'.length);
+    const auditText = JSON.stringify(await audit.read());
+    assert.equal(auditText.includes(capability), false);
+    assert.equal(auditText.includes(tokenA), false);
+
+    const recorded = await telemetry.collect();
+    assert.ok(recorded.spans.some((span) => span.name === 'browserctl.api.request' && span.attributes['browserctl.api.operation'] === 'sessions.create'));
+    assertCataloged(recorded);
+    const telemetryText = JSON.stringify(recorded);
+    assert.equal(telemetryText.includes(capability), false);
+    assert.equal(telemetryText.includes(tokenA), false);
+  });
+
+  it('closes active API sessions when cdp permission is denied or the token is revoked', async () => {
+    const ephemeralToken = await tokens.create('svc-temp');
+    await tokens.setCdp('svc-temp', true);
+    const headers = { authorization: `Bearer ${ephemeralToken}`, 'content-type': 'application/json' };
+
+    const first = (await (await fetch(`${base}/v1/sessions`, { method: 'POST', headers, body: JSON.stringify({ ephemeral: true }) })).json()) as { id: string; cdp_url: string; cdp_ws_url: string };
+    const ws1 = await connectWs(first.cdp_ws_url);
+    await tokens.setCdp('svc-temp', false);
+    await api.closeClient('svc-temp');
+    assert.equal(await ws1.closed, 1001);
+    assert.equal((await fetch(`${first.cdp_url}/json/version`)).status, 404);
+    assert.equal((await fetch(`${base}/v1/sessions`, { headers })).status, 403);
+
+    await tokens.setCdp('svc-temp', true);
+    const second = (await (await fetch(`${base}/v1/sessions`, { method: 'POST', headers, body: JSON.stringify({ ephemeral: true }) })).json()) as { id: string; cdp_url: string; cdp_ws_url: string };
+    const ws2 = await connectWs(second.cdp_ws_url);
+    await tokens.revoke('svc-temp');
+    assert.equal(await ws2.closed, 1001);
+    assert.equal((await fetch(`${second.cdp_url}/json/version`)).status, 404);
+    assert.equal((await fetch(`${base}/v1/sessions`, { headers })).status, 401);
+  });
+
+  it('excludes same-client non-API sessions from /v1/sessions and blocks CDP when a session starts closing', async () => {
+    const authA = { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' };
+    // Insert a non-API session (e.g., an MCP session) owned by the same client svc-a.
+    const nonApiId = 's-nonapi000001';
+    const nonApiBrowser = fakeBrowser();
+    const nonApiSession: Session = {
+      id: nonApiId,
+      client: 'svc-a',
+      purpose: 'agent',
+      source: { kind: 'ephemeral' },
+      createdAt: Date.now(),
+      lastActivity: Date.now(),
+      state: 'ready',
+      users: { index: 1, browserUid: 1002, sessionUid: 1003, gid: 1000 },
+      workspace: { root: run.path, profile: run.path, browserHome: run.path, browserTemp: run.path, sessionHome: run.path, files: run.path, uploads: run.path, downloads: run.path },
+      revision: undefined,
+      browser: { cdp: nonApiBrowser.cdp, pid: 124, exit: async () => true, stop: async () => nonApiBrowser.close() },
+      registration: relay.register(new ManagedTarget(nonApiBrowser.cdp), () => undefined),
+      closers: [],
+      closed: Promise.resolve(),
+    };
+    liveSessions.set(nonApiId, nonApiSession);
+    try {
+      const list = (await (await fetch(`${base}/v1/sessions`, { headers: authA })).json()) as { sessions: Array<{ id: string }> };
+      assert.equal(list.sessions.some((s) => s.id === nonApiId), false);
+      assert.equal((await fetch(`${base}/v1/sessions/${nonApiId}`, { headers: authA })).status, 404);
+      assert.equal((await fetch(`${base}/v1/sessions/${nonApiId}`, { method: 'DELETE', headers: authA })).status, 404);
+      assert.equal(liveSessions.has(nonApiId), true);
+
+      // Opening an API session and transitioning it to closing (even after takeover clears) blocks CDP immediately.
+      const created = (await (await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ ephemeral: true }) })).json()) as { id: string; cdp_url: string; cdp_ws_url: string };
+      const ws = await connectWs(created.cdp_ws_url);
+      const session = liveSessions.get(created.id)!;
+      session.state = 'closing';
+      session.takeover = undefined;
+      assert.equal((await fetch(`${created.cdp_url}/json/version`)).status, 409);
+      const duringClose = await ws.call({ id: 50, method: 'Test.duringClose' });
+      assert.equal((duringClose.error as { code: number }).code, -32000);
+      session.state = 'ready';
+      assert.equal((await fetch(`${base}/v1/sessions/${created.id}`, { method: 'DELETE', headers: authA })).status, 200);
+      assert.equal(await ws.closed, 1001);
+    } finally {
+      nonApiSession.registration?.revoke();
+      nonApiBrowser.close();
+      liveSessions.delete(nonApiId);
+    }
+  });
+
+  it('closes sessions cleanly when permissions are revoked during open or audit fails', async () => {
+    const raceToken = await tokens.create('svc-race');
+    await tokens.setCdp('svc-race', true);
+    await tokens.setLoopback('svc-race', true);
+    const headers = { authorization: `Bearer ${raceToken}`, 'content-type': 'application/json' };
+
+    // Loopback permission denied while sessions.open is in flight.
+    onOpenHook = async (client) => {
+      if (client === 'svc-race') await tokens.setLoopback('svc-race', false);
+    };
+    const loopbackRace = await fetch(`${base}/v1/sessions`, { method: 'POST', headers, body: JSON.stringify({ ephemeral: true, loopback_ports: [443] }) });
+    onOpenHook = undefined;
+    assert.equal(loopbackRace.status, 403);
+    assert.equal(liveSessions.size, 0);
+
+    // CDP permission denied while sessions.open is in flight.
+    onOpenHook = async (client) => {
+      if (client === 'svc-race') await tokens.setCdp('svc-race', false);
+    };
+    const cdpRace = await fetch(`${base}/v1/sessions`, { method: 'POST', headers, body: JSON.stringify({ ephemeral: true }) });
+    onOpenHook = undefined;
+    assert.equal(cdpRace.status, 403);
+    assert.equal(liveSessions.size, 0);
+
+    // Audit failure during session.cdp_lease closes the opened session instead of leaking it.
+    await tokens.setCdp('svc-race', true);
+    const originalRecord = audit.record.bind(audit);
+    audit.record = async (...args) => {
+      if (args[1] === 'session.cdp_lease') throw new Error('disk full');
+      return originalRecord(...args);
+    };
+    try {
+      const auditFail = await fetch(`${base}/v1/sessions`, { method: 'POST', headers, body: JSON.stringify({ ephemeral: true }) });
+      assert.equal(auditFail.status, 500);
+      assert.equal(liveSessions.size, 0);
+    } finally {
+      audit.record = originalRecord;
+      await tokens.revoke('svc-race');
+    }
+  });
+
+  it('normalizes mixed-case and default-port Host headers against an HTTPS publicBaseUrl', async () => {
+    const httpsRouter = new HttpRouter();
+    const httpsRelay = new Relay('https://browserctl.example.test');
+    const httpsSessions = makeFakeSessions(httpsRelay);
+    const httpsApi = new SessionApiEndpoint({
+      tokens,
+      sessions: httpsSessions,
+      profiles,
+      providers,
+      audit,
+      publicBaseUrl: 'https://browserctl.example.test',
+    });
+    httpsRelay.mount(httpsRouter);
+    httpsApi.mount(httpsRouter);
+    const httpsPort = await httpsRouter.listen('127.0.0.1', 0);
+    const { default: http } = await import('node:http');
+    const postWithHost = (host: string) =>
+      new Promise<{ status: number; body: Record<string, string> }>((resolve, reject) => {
+        const payload = JSON.stringify({ ephemeral: true });
+        const req = http.request(
+          {
+            host: '127.0.0.1',
+            port: httpsPort,
+            path: '/v1/sessions',
+            method: 'POST',
+            headers: {
+              host,
+              authorization: `Bearer ${tokenA}`,
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(payload),
+            },
+          },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on('data', (chunk: Buffer) => chunks.push(chunk));
+            res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+          },
+        );
+        req.on('error', reject);
+        req.end(payload);
+      });
+    try {
+      for (const host of ['browserctl.example.test', 'Browserctl.Example.Test', 'browserctl.example.test:443']) {
+        const created = await postWithHost(host);
+        assert.equal(created.status, 201, host);
+        assert.equal(created.body.cdp_url, `https://browserctl.example.test${created.body.cdp_path}`, host);
+        assert.equal(created.body.cdp_ws_url, `wss://browserctl.example.test${created.body.cdp_path}/devtools/browser`, host);
+        assert.equal(created.body.dashboard_url, 'https://browserctl.example.test/dashboard/', host);
+        const del = await fetch(`http://127.0.0.1:${httpsPort}/v1/sessions/${created.body.id}`, {
+          method: 'DELETE',
+          headers: { authorization: `Bearer ${tokenA}` },
+        });
+        assert.equal(del.status, 200);
+      }
+    } finally {
+      await httpsRouter.close();
+    }
+  });
+});

@@ -92,6 +92,14 @@ Playwright's browser tools for the bound session beside browserctl's session
 and task tools. It serves the task contract and e2e guides as MCP resources.
 See [MCP](docs/mcp.md).
 
+## Session API
+
+Programmatic services explicitly granted `cdp` access with
+`node bin/browserctl.ts admin tokens cdp <name> allow` can open, list, inspect,
+and close their own browser sessions over HTTP at `/v1/sessions` and connect to
+each session's takeover-gated CDP capability URL directly. See
+[Session API](docs/session-api.md).
+
 ## Tasks
 
 A task is a saved e2e test file that runs against a session's browser,
@@ -160,6 +168,7 @@ the oldest first while the directory exceeds its cap. See
 - [Configuration](docs/configuration.md): input layers, profiles, and protected files
 - [Dashboard](docs/dashboard.md): access, live views, sign-in sessions, profile management, and recordings
 - [MCP](docs/mcp.md): the endpoint, session and task tools, browser tools, files, and guides
+- [Session API](docs/session-api.md): opt-in HTTP session leasing and takeover-gated CDP access for service clients
 - [Recordings](docs/recordings.md): what is recorded, where it lives, and how long it is kept
 - [Lease protocol](docs/lease-protocol.md): how browserctl leases browsers from external providers
 - [Attach protocol](docs/attach-protocol.md): approval and transport for attaching to a running browser

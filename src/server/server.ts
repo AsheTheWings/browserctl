@@ -6,6 +6,7 @@ import { chmod, mkdir, readdir, rm } from 'node:fs/promises';
 import { isIPv6 } from 'node:net';
 import { dirname, join } from 'node:path';
 import { AdminServer } from '../admin/socket.ts';
+import { SessionApiEndpoint } from '../api/sessions.ts';
 import { AuditLog } from '../audit.ts';
 import { hashToken, TokenStore } from '../auth/tokens.ts';
 import { Relay } from '../browser/relay.ts';
@@ -88,8 +89,9 @@ export class BrowserctlServer {
   readonly screencasts: Screencasts;
   readonly recordings: RecordingStore;
   readonly recorder: Recorder;
-  readonly relay = new Relay();
+  readonly relay: Relay;
   readonly sessions: SessionManager;
+  readonly api: SessionApiEndpoint;
   readonly mcp: McpEndpoint;
   readonly mcpOAuth: McpOAuth | undefined;
   readonly providers: Providers;
@@ -106,6 +108,7 @@ export class BrowserctlServer {
     this.tasks = new TaskStore(config.stateDirectory);
     this.forwarder = new ModelForwarder(config.model);
     this.runs = new RunLog(config.stateDirectory);
+    this.relay = new Relay(config.publicBaseUrl);
     const internalBase = () => `http://${internalHost(config.listenAddress)}:${this.port}`;
     this.sessions = new SessionManager({
       workDirectory: config.workDirectory,
@@ -172,6 +175,14 @@ export class BrowserctlServer {
       recordings: this.recordings,
       audit: this.audit,
     });
+    this.api = new SessionApiEndpoint({
+      tokens: this.tokens,
+      sessions: this.sessions,
+      profiles: this.profiles,
+      providers: this.providers,
+      audit: this.audit,
+      publicBaseUrl: config.publicBaseUrl,
+    });
     this.mcp = new McpEndpoint({
       tokens: this.tokens,
       ...(this.mcpOAuth && { oauth: this.mcpOAuth }),
@@ -234,6 +245,7 @@ export class BrowserctlServer {
     this.#adminCommands();
     this.http.route('/healthz', (_request, response) => sendJson(response, 200, { status: 'ok' }));
     this.relay.mount(this.http);
+    this.api.mount(this.http);
     this.mcp.mount(this.http);
     this.mcpOAuth?.mount(this.http);
     this.forwarder.mount(this.http);
@@ -290,6 +302,14 @@ export class BrowserctlServer {
       await this.tokens.setStateless(client, args.allowed);
       if (!args.allowed) await this.mcp.closeDetachedClient(client);
       await this.audit.record(ADMIN_CLIENT, 'token.stateless', client, { allowed: args.allowed });
+      return { name: client, allowed: args.allowed };
+    });
+    this.admin.handle('tokens.cdp', async (args) => {
+      const client = name(args);
+      if (typeof args.allowed !== 'boolean') throw new BrowserctlError('invalid_request', 'allowed must be true or false');
+      await this.tokens.setCdp(client, args.allowed);
+      if (!args.allowed) await this.api.closeClient(client);
+      await this.audit.record(ADMIN_CLIENT, 'token.cdp', client, { allowed: args.allowed });
       return { name: client, allowed: args.allowed };
     });
     this.admin.handle('tokens.revoke', async (args) => {

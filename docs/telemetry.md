@@ -35,6 +35,10 @@ When an MCP connection closes, the server emits a
 when a browser session was bound). Requests to `/mcp` with an unknown or
 unowned `Mcp-Session-Id` emit `browserctl.mcp.session_rejected` with
 `error.type` set to `not_found`.
+Requests to `/v1/sessions` emit a `browserctl.api.request` span with
+`browserctl.api.operation` (`sessions.list`, `sessions.create`, `sessions.get`,
+`sessions.delete`, or `unknown`), `http.response.status_code`, and
+`browserctl.session.id` when one session is targeted.
 A `browserctl.screencast.capture_start` span identifies the `discover`,
 `attach`, or `start` stage and records any command failure. If Chrome
 rejects a start because the page is temporarily inactive, Browserctl
