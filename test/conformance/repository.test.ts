@@ -109,6 +109,13 @@ describe('image pins', () => {
     assert.ok(read('.github/actions/qualify/action.yml').includes('echo "$ORAS_SHA256  oras" | sha256sum -c -'));
   });
 
+  it('keeps draft pull request runs out of the active pull request concurrency group', () => {
+    const workflow = read('.github/workflows/image.yml');
+    const concurrency = workflow.slice(workflow.indexOf('concurrency:'), workflow.indexOf('\nenv:'));
+    assert.match(concurrency, /group:.*!github\.event\.pull_request\.draft/);
+    assert.match(concurrency, /cancel-in-progress:.*!github\.event\.pull_request\.draft/);
+  });
+
   it('gives the reference compose file host networking and exactly the server capabilities', () => {
     const compose = read('compose.yaml');
     assert.match(compose, /^    network_mode: host$/m);
