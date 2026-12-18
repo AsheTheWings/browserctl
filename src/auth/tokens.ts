@@ -13,6 +13,7 @@ export interface ClientRecord {
   manageSessions?: true;
   loopback?: true;
   stateless?: true;
+  cdp?: true;
 }
 
 interface TokenFile {
@@ -52,7 +53,8 @@ export class TokenStore {
       typeof client.createdAt === 'string' && (client.profileNotes === undefined || client.profileNotes === true) &&
       (client.manageSessions === undefined || client.manageSessions === true) &&
       (client.loopback === undefined || client.loopback === true) &&
-      (client.stateless === undefined || client.stateless === true);
+      (client.stateless === undefined || client.stateless === true) &&
+      (client.cdp === undefined || client.cdp === true);
     const nameable = (client: ClientRecord) => CLIENT_NAME.test(client.name) && !RESERVED_NAMES.has(client.name);
     if (
       !Array.isArray(clients) ||
@@ -148,6 +150,23 @@ export class TokenStore {
         if (client.name !== name) return client;
         const { stateless: _stateless, ...identity } = client;
         return { ...identity, ...(allowed && { stateless: true as const }) };
+      });
+      await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
+      this.#clients = clients;
+    });
+  }
+
+  canAccessCdp(name: string): boolean {
+    return this.#clients.some((client) => client.name === name && client.cdp === true);
+  }
+
+  setCdp(name: string, allowed: boolean): Promise<void> {
+    return this.#serializer.run(async () => {
+      if (!this.has(name)) throw new BrowserctlError('not_found', `no client ${name}`);
+      const clients = this.#clients.map((client) => {
+        if (client.name !== name) return client;
+        const { cdp: _cdp, ...identity } = client;
+        return { ...identity, ...(allowed && { cdp: true as const }) };
       });
       await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
       this.#clients = clients;

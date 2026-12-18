@@ -27,8 +27,16 @@ sessions at once. Clients explicitly granted session-management access via
 `browserctl admin tokens sessions <name> allow` can list and close any live
 session across the server, without gaining access to another session's
 capability URL, browser tools, or page content. Session workers and task runs
-reach their session's browser through a 256-bit capability URL, which no tool or
-signal exposes.
+reach their session's browser through a 256-bit capability URL, which no MCP tool or
+signal exposes. Clients explicitly granted `cdp` access via
+`browserctl admin tokens cdp <name> allow` can lease their own sessions through
+`/v1/sessions` and receive a derived takeover-gated 256-bit capability URL for
+direct CDP access; other clients' sessions, MCP sessions, and unknown IDs all
+answer `404`, and denying `cdp` access or revoking the token closes those
+sessions and revokes their capability URLs at once. During an active operator
+takeover, the relay refuses `/json/version` and WebSocket upgrades on leased
+capabilities with `409` and rejects commands on open CDP sockets without
+forwarding them to the browser.
 The relay answers 404 for a wrong or revoked capability, and the dashboard
 checks its own session cookie and Origin before any state change or live
 view.

@@ -1,0 +1,59 @@
+# Session API
+
+How do programmatic clients lease browser sessions over HTTP and drive them over CDP?
+
+## Authorization
+
+The session API at `/v1/sessions` is off by default for client tokens. Grant or
+withdraw access for a named token with the admin command:
+
+```sh
+node bin/browserctl.ts admin tokens cdp <name> allow
+node bin/browserctl.ts admin tokens cdp <name> deny
+```
+
+Requests send `Authorization: Bearer <token>`. Missing or invalid tokens answer
+`401`; valid tokens without the `cdp` grant answer `403`. OAuth MCP tokens do
+not receive `cdp` access. Denying `cdp` access or revoking the token closes the
+client's active API sessions and revokes their CDP capability URLs at once.
+
+## Endpoints
+
+| Method and path | Behavior |
+| --- | --- |
+| `POST /v1/sessions` | Opens a browser session (`201`) and returns its metadata alongside `cdp_path`, `cdp_url`, and `cdp_ws_url`. |
+| `GET /v1/sessions` | Lists live API-leased sessions owned by the authenticated client. |
+| `GET /v1/sessions/:id` | Inspects one live API-leased session owned by the authenticated client and refreshes its idle activity timestamp. |
+| `DELETE /v1/sessions/:id` | Closes one API-leased session owned by the authenticated client, closing open CDP WebSockets and revoking its capability URL. |
+
+Unknown session IDs, non-API sessions, and sessions owned by another client all
+answer `404`.
+
+### Opening a session
+
+`POST /v1/sessions` accepts the same JSON source fields as MCP `session_open`
+(up to 16 KiB):
+
+- `source`: `{"type":"ephemeral"}`, `{"type":"profile","name":"<profile>"}`, or
+  `{"type":"existing"}` (requires an explicit attach `provider`)
+- Shorthand forms: `ephemeral: true`, `profile: "<name>"`, or `provider: "<name>"`
+- Optional `slot` (external lease providers), `wait_seconds` (`0`–`60` to wait
+  for a managed slot when full), and `loopback_ports` (up to 32 TCP ports on
+  `127.0.0.1`; requires `browserctl admin tokens loopback <name> allow`)
+
+When no slot is available, `POST /v1/sessions` answers `503` with `error:
+"capacity"`, `errorClass: "capacity"`, `provider`, `capacity` when known, and
+`alternatives`.
+
+### Connecting over CDP and operator takeover
+
+Pass `cdp_url` (HTTP `/json/version` base) or `cdp_ws_url` directly to a CDP
+client such as Playwright's `chromium.connectOverCDP`. Each API session holds
+its own derived 256-bit capability URL separate from dashboard viewing.
+
+When an operator starts interactive takeover on a managed session in the
+dashboard, `GET /v1/sessions/:id` reports `takeover: true`, `/json/version` and
+new WebSocket upgrades on the leased capability answer `409`, and commands sent
+over an already-open CDP WebSocket receive a CDP error (`code: -32000`) without
+reaching the browser. Once the operator hands control back (`takeover: false`),
+existing WebSockets resume without reconnecting.

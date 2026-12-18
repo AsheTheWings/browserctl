@@ -1,12 +1,13 @@
 {
   "schema_version": "opentelemetry.producer/signal-catalog/v1",
-  "catalog_version": 10,
+  "catalog_version": 11,
   "service_namespace": "browserctl",
   "service_names": ["browserctl-server", "browserctl-admin"],
   "catalog": {
     "traces": [
       "browserctl.qualification",
       "browserctl.admin.command",
+      "browserctl.api.request",
       "browserctl.mcp.tool_call",
       "browserctl.session.open",
       "browserctl.session.close",
@@ -49,6 +50,7 @@
     "traces": [
       "browserctl.session.id",
       "browserctl.admin.command",
+      "browserctl.api.operation",
       "browserctl.tool",
       "browserctl.session.source",
       "browserctl.session.close_reason",
