@@ -1,6 +1,6 @@
 import type { IncomingMessage } from 'node:http';
 import { WebSocket } from 'ws';
-import type { RelayTarget } from '../browser/relay.ts';
+import { TAKEOVER_BLOCKED_MESSAGE, type RelayTarget } from '../browser/relay.ts';
 import { readProtectedFile } from '../config/config.ts';
 import type { AttachProviderConfig } from '../config/schema.ts';
 import { BrowserctlError } from '../errors.ts';
@@ -226,7 +226,7 @@ export class ExistingTarget implements RelayTarget {
     await this.lost;
   }
 
-  serve(socket: WebSocket, onTraffic: () => void): void {
+  serve(socket: WebSocket, onTraffic: () => void, isBlocked?: () => boolean): void {
     const upstream = this.#upstream;
     if (this.#served || upstream.readyState !== WebSocket.OPEN) {
       socket.close(1008, 'attachment unavailable');
@@ -249,6 +249,13 @@ export class ExistingTarget implements RelayTarget {
       try { command = JSON.parse(raw.toString()); } catch { socket.terminate(); return; }
       if (!command || !Number.isSafeInteger(command.id) || typeof command.method !== 'string') {
         socket.terminate();
+        return;
+      }
+      if (isBlocked?.()) {
+        send(socket, Buffer.from(JSON.stringify({
+          id: command.id, ...(typeof command.sessionId === 'string' && { sessionId: command.sessionId }),
+          error: { code: -32000, message: TAKEOVER_BLOCKED_MESSAGE },
+        })));
         return;
       }
       onTraffic();

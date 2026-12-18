@@ -503,10 +503,10 @@ export class SessionManager {
     const label = sourceLabel(session);
     const provider = sessionProvider(session.source);
     void inSpan('browserctl.session.close', { 'browserctl.session.id': session.id, 'browserctl.session.source': label, 'browserctl.session.close_reason': reason, ...(provider && { 'browserctl.provider': provider }) }, async () => {
+      session.registration?.revoke();
       if (session.takeover || this.#startingTakeover.has(session)) {
         await this.releaseTakeover(session, session.takeover?.by ?? session.client, 'session_closed').catch(() => undefined);
       }
-      session.registration?.revoke();
       for (const closer of [...session.closers].reverse()) {
         await closer(reason).catch(() => undefined);
       }

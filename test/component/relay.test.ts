@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
-import { WebSocket } from 'ws';
+import { WebSocket, WebSocketServer } from 'ws';
 import { ManagedTarget, Relay } from '../../src/browser/relay.ts';
+import { ExternalTarget } from '../../src/providers/external.ts';
 import { HttpRouter } from '../../src/server/http.ts';
 import { fakeBrowser, type FakeBrowser } from '../support/fake-cdp.ts';
 
@@ -161,6 +162,144 @@ describe('CDP relay', () => {
     assert.equal(await client.closed, 1001);
     assert.equal((await fetch(`${second.endpoint(base)}/json/version`)).status, 404);
     assert.throws(() => parent.derive(() => undefined), /revoked/);
+  });
+
+  it('blocks HTTP, upgrades, and open WebSocket commands on a gated capability while leaving unblocked siblings open', async () => {
+    let blocked = false;
+    let gatedTraffic = 0;
+    const parent = relay.register(new ManagedTarget(browser.cdp), () => undefined);
+    const gated = parent.derive(() => (gatedTraffic += 1), { isBlocked: () => blocked });
+    const watcher = parent.derive(() => undefined);
+    const wsUrl = `${gated.endpoint(base).replace('http:', 'ws:')}/devtools/browser`;
+    const client = await connect(wsUrl);
+
+    const beforeReply = await client.call({ id: 10, method: 'Test.ping' });
+    assert.equal((beforeReply.result as { echo: string }).echo, 'Test.ping');
+
+    blocked = true;
+    const trafficBeforeBlocked = gatedTraffic;
+    const receivedBeforeBlocked = browser.received.length;
+
+    const versionRes = await fetch(`${gated.endpoint(base)}/json/version`);
+    assert.equal(versionRes.status, 409);
+    assert.equal(((await versionRes.json()) as { errorClass: string }).errorClass, 'conflict');
+    await assert.rejects(connect(wsUrl), /409/);
+
+    const refused = await client.call({ id: 11, method: 'Test.blocked' });
+    assert.equal((refused.error as { code: number; message: string }).code, -32000);
+    assert.match((refused.error as { message: string }).message, /taken over/);
+    assert.equal(gatedTraffic, trafficBeforeBlocked, 'blocked commands do not count as session traffic');
+    assert.equal(browser.received.length, receivedBeforeBlocked, 'blocked commands never reach the browser');
+
+    // Unblocked sibling capability (e.g. dashboard watchEndpoint) remains unaffected during takeover.
+    assert.equal((await fetch(`${watcher.endpoint(base)}/json/version`)).status, 200);
+
+    blocked = false;
+    assert.equal((await fetch(`${gated.endpoint(base)}/json/version`)).status, 200);
+    const resumed = await client.call({ id: 12, method: 'Test.resumed' });
+    assert.equal((resumed.result as { echo: string }).echo, 'Test.resumed');
+    assert.ok(gatedTraffic > trafficBeforeBlocked);
+
+    client.socket.close();
+    await client.closed;
+    parent.revoke();
+  });
+
+  it('uses wss:// in webSocketDebuggerUrl when the Host matches an HTTPS publicBaseUrl', async () => {
+    const httpsRouter = new HttpRouter();
+    const httpsRelay = new Relay('https://browserctl.example.test');
+    httpsRelay.mount(httpsRouter);
+    const port = await httpsRouter.listen('127.0.0.1', 0);
+    const reg = httpsRelay.register(new ManagedTarget(browser.cdp), () => undefined);
+    try {
+      const localRes = await fetch(`http://127.0.0.1:${port}/cdp/${reg.capability}/json/version`);
+      assert.equal(localRes.status, 200);
+      assert.equal(
+        ((await localRes.json()) as { webSocketDebuggerUrl: string }).webSocketDebuggerUrl,
+        `ws://127.0.0.1:${port}/cdp/${reg.capability}/devtools/browser`,
+      );
+      const { default: http } = await import('node:http');
+      for (const host of ['browserctl.example.test', 'Browserctl.Example.Test', 'browserctl.example.test:443']) {
+        const publicBody = await new Promise<{ status: number; body: Record<string, string> }>((resolve, reject) => {
+          const req = http.request(
+            { host: '127.0.0.1', port, path: `/cdp/${reg.capability}/json/version`, headers: { host } },
+            (res) => {
+              const chunks: Buffer[] = [];
+              res.on('data', (chunk: Buffer) => chunks.push(chunk));
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(Buffer.concat(chunks).toString('utf8')) }));
+            },
+          );
+          req.on('error', reject);
+          req.end();
+        });
+        assert.equal(publicBody.status, 200, host);
+        assert.equal(
+          publicBody.body.webSocketDebuggerUrl,
+          `wss://browserctl.example.test/cdp/${reg.capability}/devtools/browser`,
+          host,
+        );
+      }
+    } finally {
+      reg.revoke();
+      await httpsRouter.close();
+    }
+  });
+
+  it('rejects blocked and buffered-while-connecting commands in ExternalTarget.serve', async () => {
+    const upstreamReceived: Array<Record<string, unknown>> = [];
+    let releaseUpgrade!: () => void;
+    const upgradeGate = new Promise<void>((resolve) => (releaseUpgrade = resolve));
+    const upstreamWss = new WebSocketServer({ noServer: true });
+    upstreamWss.on('connection', (ws) => {
+      ws.on('message', (raw) => {
+        const msg = JSON.parse(raw.toString()) as Record<string, unknown>;
+        upstreamReceived.push(msg);
+        ws.send(JSON.stringify({ id: msg.id, result: { echoed: msg.method } }));
+      });
+    });
+    const upstreamRouter = new HttpRouter();
+    upstreamRouter.upgrade('/devtools/browser', (req, sock, head) => {
+      void upgradeGate.then(() => {
+        upstreamWss.handleUpgrade(req, sock, head, (ws) => upstreamWss.emit('connection', ws, req));
+      });
+    });
+    const upstreamPort = await upstreamRouter.listen('127.0.0.1', 0);
+
+    const extRouter = new HttpRouter();
+    const extRelay = new Relay();
+    extRelay.mount(extRouter);
+    const extPort = await extRouter.listen('127.0.0.1', 0);
+
+    let blocked = false;
+    const target = new ExternalTarget(() => ({ base: new URL(`http://127.0.0.1:${upstreamPort}/`), headers: { authorization: 'Bearer test' } }));
+    const reg = extRelay.register(target, () => undefined, { isBlocked: () => blocked });
+    try {
+      const client = await connect(`ws://127.0.0.1:${extPort}/cdp/${reg.capability}/devtools/browser`);
+      // Send a message while upstream upgrade is still pending, then flip blocked before upstream opens.
+      const bufferedPromise = client.call({ id: 21, method: 'Test.buffered' });
+      blocked = true;
+      releaseUpgrade();
+      const bufferedReply = await bufferedPromise;
+      assert.equal((bufferedReply.error as { code: number }).code, -32000);
+      assert.equal(upstreamReceived.length, 0, 'buffered command rejected when takeover started before upstream opened');
+
+      const whileBlocked = await client.call({ id: 22, method: 'Test.stillBlocked' });
+      assert.equal((whileBlocked.error as { code: number }).code, -32000);
+      assert.equal(upstreamReceived.length, 0);
+
+      blocked = false;
+      const resumed = await client.call({ id: 23, method: 'Test.allowed' });
+      assert.deepEqual(resumed.result, { echoed: 'Test.allowed' });
+      assert.equal(upstreamReceived.length, 1);
+
+      client.socket.close();
+      await client.closed;
+    } finally {
+      reg.revoke();
+      await extRouter.close();
+      await upstreamRouter.close();
+      upstreamWss.close();
+    }
   });
 });
 

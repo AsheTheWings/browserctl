@@ -6,22 +6,39 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer, type RawData } from 'ws';
 import type { HttpRouter } from '../server/http.ts';
-import { notFound, refuseUpgrade, sendJson } from '../server/http.ts';
+import { notFound, refuseUpgrade, sendError, sendJson } from '../server/http.ts';
+import { BrowserctlError } from '../errors.ts';
 import type { CdpConnection, CdpMessage } from './cdp.ts';
 
 const PREFIX = '/cdp';
 const CAPABILITY = /^[A-Za-z0-9_-]{43}$/;
-const HOST = /^[A-Za-z0-9.-]+(:[0-9]{1,5})?$|^\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?$/;
+export const RELAY_HOST = /^[A-Za-z0-9.-]+(:[0-9]{1,5})?$|^\[[0-9A-Fa-f:.]+\](:[0-9]{1,5})?$/;
+
+/** Whether a Host header matches a configured public origin after case and default-port normalization. */
+export function matchesPublicOrigin(host: string, publicOrigin: URL): boolean {
+  if (!RELAY_HOST.test(host)) return false;
+  try {
+    return new URL(`${publicOrigin.protocol}//${host}`).host === publicOrigin.host;
+  } catch {
+    return false;
+  }
+}
 const MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
 /** Commands whose reply names a new session the calling client owns. */
 const ATTACHING = new Set(['Target.attachToTarget', 'Target.attachToBrowserTarget']);
+export const TAKEOVER_BLOCKED_MESSAGE = 'an operator has taken over this session; wait until control is released';
+
+export interface RelayOptions {
+  /** When true, refuse new HTTP/WebSocket access with 409 and reject CDP commands on open sockets. */
+  isBlocked?: () => boolean;
+}
 
 /** What a capability grants access to: one session's browser. */
 export interface RelayTarget {
   /** The /json/version fields other than the WebSocket URL. */
   version(): Promise<Record<string, unknown>>;
   /** Serve one WebSocket client until either side closes; onTraffic runs for each client message. */
-  serve(socket: WebSocket, onTraffic: () => void): void;
+  serve(socket: WebSocket, onTraffic: () => void, isBlocked?: () => boolean): void;
 }
 
 export interface Registration {
@@ -31,22 +48,28 @@ export interface Registration {
   /** End the capability and every capability derived from it: their connections close, and their paths answer 404. */
   revoke(): void;
   /** Another capability for the same target, such as for one task run; revoking either ends it. */
-  derive(onTraffic: () => void): Registration;
+  derive(onTraffic: () => void, options?: RelayOptions): Registration;
 }
 
 interface Entry {
   target: RelayTarget;
   onTraffic: () => void;
+  isBlocked?: () => boolean;
   sockets: Set<WebSocket>;
 }
 
 export class Relay {
   readonly #entries = new Map<string, Entry>();
   readonly #server = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false });
+  readonly #publicOrigin: URL | undefined;
 
-  register(target: RelayTarget, onTraffic: () => void): Registration {
+  constructor(publicBaseUrl?: string) {
+    this.#publicOrigin = publicBaseUrl ? new URL(publicBaseUrl) : undefined;
+  }
+
+  register(target: RelayTarget, onTraffic: () => void, options?: RelayOptions): Registration {
     const capability = randomBytes(32).toString('base64url');
-    const entry: Entry = { target, onTraffic, sockets: new Set() };
+    const entry: Entry = { target, onTraffic, ...(options?.isBlocked && { isBlocked: options.isBlocked }), sockets: new Set() };
     this.#entries.set(capability, entry);
     const derived = new Set<Registration>();
     const registration: Registration = {
@@ -58,9 +81,14 @@ export class Relay {
         this.#entries.delete(capability);
         for (const socket of entry.sockets) socket.close(1001, 'session ended');
       },
-      derive: (childTraffic) => {
+      derive: (childTraffic, childOptions) => {
         if (this.#entries.get(capability) !== entry) throw new Error('the capability is revoked');
-        const child = this.register(target, childTraffic);
+        const parentBlocked = entry.isBlocked;
+        const childBlocked = childOptions?.isBlocked;
+        const isBlocked = parentBlocked && childBlocked
+          ? () => parentBlocked() || childBlocked()
+          : (childBlocked ?? parentBlocked);
+        const child = this.register(target, childTraffic, isBlocked ? { isBlocked } : undefined);
         derived.add(child);
         return {
           ...child,
@@ -91,18 +119,25 @@ export class Relay {
   async #http(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
     const found = this.#lookup(url);
     const host = request.headers.host ?? '';
-    if (!found || request.method !== 'GET' || !['/json/version', '/json/version/'].includes(found.rest) || !HOST.test(host)) {
+    if (!found || request.method !== 'GET' || !['/json/version', '/json/version/'].includes(found.rest) || !RELAY_HOST.test(host)) {
       return notFound(response);
+    }
+    if (found.entry.isBlocked?.()) {
+      return sendError(response, new BrowserctlError('conflict', TAKEOVER_BLOCKED_MESSAGE));
     }
     found.entry.onTraffic();
     const version = await found.entry.target.version();
-    sendJson(response, 200, { ...version, webSocketDebuggerUrl: `ws://${host}${PREFIX}/${found.capability}/devtools/browser` });
+    const httpsPublic = this.#publicOrigin?.protocol === 'https:' && matchesPublicOrigin(host, this.#publicOrigin);
+    const wsScheme = httpsPublic ? 'wss' : 'ws';
+    const wsHost = httpsPublic ? this.#publicOrigin!.host : host;
+    sendJson(response, 200, { ...version, webSocketDebuggerUrl: `${wsScheme}://${wsHost}${PREFIX}/${found.capability}/devtools/browser` });
   }
 
   #upgrade(request: IncomingMessage, socket: Duplex, head: Buffer, url: URL): void {
     const found = this.#lookup(url);
     if (!found || !/^\/devtools\/browser(\/[A-Za-z0-9-]*)?$/.test(found.rest)) return refuseUpgrade(socket, 404, 'Not Found');
     const { entry } = found;
+    if (entry.isBlocked?.()) return refuseUpgrade(socket, 409, 'Conflict');
     this.#server.handleUpgrade(request, socket, head, (client) => {
       if (!this.#entries.has(found.capability)) {
         client.close(1001, 'session ended');
@@ -110,12 +145,12 @@ export class Relay {
       }
       entry.sockets.add(client);
       client.once('close', () => entry.sockets.delete(client));
-      entry.target.serve(client, entry.onTraffic);
+      entry.target.serve(client, entry.onTraffic, entry.isBlocked);
     });
   }
 }
 
-function parseClientMessage(raw: RawData): (CdpMessage & { id: number; method: string }) | undefined {
+export function parseCdpClientMessage(raw: RawData): (CdpMessage & { id: number; method: string }) | undefined {
   try {
     const message = JSON.parse(raw.toString()) as CdpMessage;
     if (typeof message !== 'object' || message === null || !Number.isSafeInteger(message.id) || typeof message.method !== 'string') return undefined;
@@ -145,7 +180,7 @@ export class ManagedTarget implements RelayTarget {
     };
   }
 
-  serve(socket: WebSocket, onTraffic: () => void): void {
+  serve(socket: WebSocket, onTraffic: () => void, isBlocked?: () => boolean): void {
     const cdp = this.#cdp;
     const early: RawData[] = [];
     let root: string | undefined;
@@ -160,8 +195,18 @@ export class ManagedTarget implements RelayTarget {
       return rest;
     };
     const handle = (raw: RawData) => {
+      const message = parseCdpClientMessage(raw);
+      if (isBlocked?.()) {
+        if (message) {
+          send({
+            id: message.id,
+            error: { code: -32000, message: TAKEOVER_BLOCKED_MESSAGE },
+            ...(message.sessionId && { sessionId: message.sessionId }),
+          });
+        }
+        return;
+      }
       onTraffic();
-      const message = parseClientMessage(raw);
       if (!message) return;
       const sessionId = message.sessionId ?? root!;
       if (!owned.has(sessionId)) {

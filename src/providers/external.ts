@@ -5,7 +5,7 @@ import { WebSocket, type RawData } from 'ws';
 import type { ProviderConfig } from '../config/schema.ts';
 import { BrowserctlError, errorClassOf } from '../errors.ts';
 import type { DisplayBrowser, RecordingBrowser, WindowBrowser } from '../browser/display.ts';
-import type { RelayTarget } from '../browser/relay.ts';
+import { parseCdpClientMessage, TAKEOVER_BLOCKED_MESSAGE, type RelayTarget } from '../browser/relay.ts';
 import { packRevision } from '../profiles/archive.ts';
 import type { ProfileStore } from '../profiles/store.ts';
 import type { ExternalOpener, Session, SessionBrowser } from '../sessions/manager.ts';
@@ -76,7 +76,7 @@ export class ExternalTarget implements RelayTarget {
     return `ws://${host}${path}`;
   }
 
-  serve(socket: WebSocket, onTraffic: () => void): void {
+  serve(socket: WebSocket, onTraffic: () => void, isBlocked?: () => boolean): void {
     // Messages keep their frame type: Chrome drops a connection that sends CDP in a binary frame.
     const pending: Array<{ raw: RawData; isBinary: boolean }> = [];
     let pendingBytes = 0;
@@ -89,9 +89,24 @@ export class ExternalTarget implements RelayTarget {
       upstream?.close();
       if (socket.readyState === WebSocket.OPEN) socket.close(1001, 'browser closed');
     };
+    const rejectBlocked = (raw: RawData, isBinary: boolean) => {
+      if (isBinary) return;
+      const message = parseCdpClientMessage(raw);
+      if (message && socket.readyState === WebSocket.OPEN) {
+        socket.send(JSON.stringify({
+          id: message.id,
+          error: { code: -32000, message: TAKEOVER_BLOCKED_MESSAGE },
+          ...(message.sessionId && { sessionId: message.sessionId }),
+        }));
+      }
+    };
     socket.on('message', (raw, isBinary) => {
-      onTraffic();
       if (closed) return;
+      if (isBlocked?.()) {
+        rejectBlocked(raw, isBinary);
+        return;
+      }
+      onTraffic();
       if (upstream?.readyState === WebSocket.OPEN) upstream.send(raw, { binary: isBinary });
       else {
         pendingBytes += Array.isArray(raw) ? raw.reduce((sum, chunk) => sum + chunk.byteLength, 0) : raw.byteLength;
@@ -113,7 +128,10 @@ export class ExternalTarget implements RelayTarget {
         if (closed) return;
         upstream = new WebSocket(url, { headers, handshakeTimeout: VERSION_TIMEOUT_MS, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false, followRedirects: false });
         upstream.on('open', () => {
-          for (const { raw, isBinary } of pending.splice(0)) upstream!.send(raw, { binary: isBinary });
+          for (const { raw, isBinary } of pending.splice(0)) {
+            if (isBlocked?.()) rejectBlocked(raw, isBinary);
+            else upstream!.send(raw, { binary: isBinary });
+          }
         });
         upstream.on('message', (raw, isBinary) => {
           if (socket.readyState === WebSocket.OPEN) socket.send(raw, { binary: isBinary });

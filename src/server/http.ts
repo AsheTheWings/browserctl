@@ -25,13 +25,17 @@ export function sendJson(response: ServerResponse, status: number, body: unknown
   response.end(text);
 }
 
+export function statusForErrorClass(errorClass: string): number {
+  return STATUS[errorClass] ?? 500;
+}
+
 export function sendError(response: ServerResponse, error: unknown): void {
   if (response.headersSent) {
     response.destroy();
     return;
   }
   const errorClass = errorClassOf(error);
-  sendJson(response, STATUS[errorClass] ?? 500, { error: publicMessage(error), errorClass });
+  sendJson(response, statusForErrorClass(errorClass), { error: publicMessage(error), errorClass });
 }
 
 export function notFound(response: ServerResponse): void {
