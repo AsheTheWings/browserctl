@@ -96,7 +96,8 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
       onClose: (listener: (session: Session, reason: CloseReason) => void) => {
         closeListeners.push(listener);
       },
-      open: async (client: string, source: Source) => {
+      open: async (client: string, source: Source, _purpose = 'agent', _signal?: AbortSignal, options?: { queueTimeoutMs?: number; record?: boolean }) => {
+        const record = options?.record ?? true;
         if (source.kind === 'profile') await profiles.get(source.profile);
         if (liveSessions.size >= maxSlots) {
           throw new BrowserctlError('capacity', 'no managed browser slot is free');
@@ -110,6 +111,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
           client,
           purpose: 'agent',
           source,
+          record,
           createdAt: Date.now(),
           lastActivity: Date.now(),
           state: 'ready',
@@ -378,6 +380,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
       client: 'svc-a',
       purpose: 'agent',
       source: { kind: 'ephemeral' },
+      record: true,
       createdAt: Date.now(),
       lastActivity: Date.now(),
       state: 'ready',
@@ -454,6 +457,98 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
     } finally {
       audit.record = originalRecord;
       await tokens.revoke('svc-race');
+    }
+  });
+
+  it('enforces skip-recording authorization, cross-principal isolation, managed refusal, and GET descriptions', async () => {
+    const authA = { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' };
+    const authB = { authorization: `Bearer ${tokenB}`, 'content-type': 'application/json' };
+
+    // Non-boolean record fails with 400.
+    const badType = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ provider: 'cloud', record: 'no' }) });
+    assert.equal(badType.status, 400);
+
+    // Without skip-recording grant, record: false returns 403.
+    const denied = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ provider: 'cloud', record: false }) });
+    assert.equal(denied.status, 403);
+    assert.equal(((await denied.json()) as { errorClass: string }).errorClass, 'unauthorized');
+
+    // Grant skip-recording to svc-a only: svc-b still gets 403 (cross-principal isolation).
+    await tokens.setSkipRecording('svc-a', true);
+    const deniedB = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authB, body: JSON.stringify({ provider: 'cloud', record: false }) });
+    assert.equal(deniedB.status, 403);
+    assert.equal(((await deniedB.json()) as { errorClass: string }).errorClass, 'unauthorized');
+
+    // Local managed sessions (ephemeral, profile, and explicit provider: 'managed') all refuse record: false with 400.
+    for (const payload of [
+      { ephemeral: true, record: false },
+      { profile: 'x-reader', record: false },
+      { source: { type: 'ephemeral' }, provider: 'managed', record: false },
+    ]) {
+      const managedRefused = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify(payload) });
+      assert.equal(managedRefused.status, 400, JSON.stringify(payload));
+      assert.equal(((await managedRefused.json()) as { errorClass: string }).errorClass, 'invalid_request');
+    }
+
+    // External provider defaults to record: true; record: false succeeds with 201 and reports record on GET list/get.
+    const recordedRes = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ provider: 'cloud' }) });
+    assert.equal(recordedRes.status, 201);
+    const recordedBody = (await recordedRes.json()) as { id: string; record: boolean };
+    assert.equal(recordedBody.record, true);
+
+    const unrecordedRes = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ provider: 'cloud', record: false }) });
+    assert.equal(unrecordedRes.status, 201);
+    const unrecordedBody = (await unrecordedRes.json()) as { id: string; record: boolean };
+    assert.equal(unrecordedBody.record, false);
+
+    const getOne = (await (await fetch(`${base}/v1/sessions/${unrecordedBody.id}`, { headers: authA })).json()) as { id: string; record: boolean };
+    assert.equal(getOne.record, false);
+    const listA = (await (await fetch(`${base}/v1/sessions`, { headers: authA })).json()) as { sessions: Array<{ id: string; record: boolean }> };
+    assert.equal(listA.sessions.find((s) => s.id === recordedBody.id)?.record, true);
+    assert.equal(listA.sessions.find((s) => s.id === unrecordedBody.id)?.record, false);
+
+    // Grant svc-b and open its own unrecorded session; revoking svc-a closes only svc-a's unrecorded session.
+    await tokens.setSkipRecording('svc-b', true);
+    const unrecordedBRes = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authB, body: JSON.stringify({ provider: 'cloud', record: false }) });
+    assert.equal(unrecordedBRes.status, 201);
+    const unrecordedB = (await unrecordedBRes.json()) as { id: string; record: boolean };
+    assert.equal(unrecordedB.record, false);
+
+    await tokens.setSkipRecording('svc-a', false);
+    await api.closeClientUnrecorded('svc-a');
+    assert.equal((await fetch(`${base}/v1/sessions/${unrecordedBody.id}`, { headers: authA })).status, 404);
+    assert.equal((await fetch(`${base}/v1/sessions/${recordedBody.id}`, { headers: authA })).status, 200);
+    assert.equal((await fetch(`${base}/v1/sessions/${unrecordedB.id}`, { headers: authB })).status, 200);
+    assert.equal((await fetch(`${base}/v1/sessions/${recordedBody.id}`, { method: 'DELETE', headers: authA })).status, 200);
+    assert.equal((await fetch(`${base}/v1/sessions/${unrecordedB.id}`, { method: 'DELETE', headers: authB })).status, 200);
+    await tokens.setSkipRecording('svc-b', false);
+
+    // Concurrent revocation during sessions.open returns 403 and closes the session.
+    await tokens.setSkipRecording('svc-a', true);
+    onOpenHook = async (client) => {
+      if (client === 'svc-a') await tokens.setSkipRecording('svc-a', false);
+    };
+    const raceRes = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ provider: 'cloud', record: false }) });
+    onOpenHook = undefined;
+    assert.equal(raceRes.status, 403);
+    assert.equal(liveSessions.size, 0);
+
+    // Concurrent revocation during audit.record returns 403 and closes the session.
+    await tokens.setSkipRecording('svc-a', true);
+    const origAudit = audit.record.bind(audit);
+    audit.record = async (...args) => {
+      const res = await origAudit(...args);
+      if (args[1] === 'session.cdp_lease' && args[0] === 'svc-a') {
+        await tokens.setSkipRecording('svc-a', false);
+      }
+      return res;
+    };
+    try {
+      const auditRace = await fetch(`${base}/v1/sessions`, { method: 'POST', headers: authA, body: JSON.stringify({ provider: 'cloud', record: false }) });
+      assert.equal(auditRace.status, 403);
+      assert.equal(liveSessions.size, 0);
+    } finally {
+      audit.record = origAudit;
     }
   });
 

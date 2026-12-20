@@ -196,7 +196,7 @@ describe('recording store', () => {
 });
 
 describe('recorder', () => {
-  const session = (id: string): { session: Session; close: () => void } => {
+  const session = (id: string, record = true): { session: Session; close: () => void } => {
     let close!: () => void;
     const closed = new Promise<void>((resolve) => (close = resolve));
     return {
@@ -205,6 +205,7 @@ describe('recorder', () => {
         client: 'operator',
         purpose: 'agent',
         source: { kind: 'ephemeral' },
+        record,
         createdAt: Date.now(),
         state: 'ready',
         closed,
@@ -340,5 +341,89 @@ describe('recorder', () => {
       async () => undefined,
     );
     assert.ok(reported(logs, 's-oldrepair01'));
+  });
+
+  it('skips recording sessions with record: false while still recording sessions with record: true', async () => {
+    const run = await runDirectory();
+    try {
+      const begun: string[] = [];
+      const finished: string[] = [];
+      const unrecorded = session('s-skiprecord01', false);
+      const normal = session('s-keeprecord01', true);
+      await recorded(
+        {
+          load: async () => [],
+          begin: async (recording) => void begun.push(recording.session),
+          finish: async (name) => {
+            finished.push(name);
+            return 'finished';
+          },
+          sweep: async () => [],
+          partPath: (name) => join(run.path, `${name}.mp4.part`),
+        },
+        async (open) => {
+          open(unrecorded.session);
+          open(normal.session);
+          unrecorded.close();
+          normal.close();
+          await eventually(() => finished.includes(normal.session.id));
+        },
+      );
+      assert.deepEqual(begun, [normal.session.id]);
+      assert.deepEqual(finished, [normal.session.id]);
+    } finally {
+      await run.remove();
+    }
+  });
+
+  it('skips captureRecording() on an external RecordingBrowser when record is false while keeping captureWindow() available', async () => {
+    const run = await runDirectory();
+    try {
+      const { PassThrough } = await import('node:stream');
+      let captureRecordingCalls = 0;
+      let captureWindowCalls = 0;
+      const begun: string[] = [];
+      const unrecorded = session('s-extskip0001', false);
+      unrecorded.session.source = { kind: 'ephemeral', runtime: 'cloud' };
+      const browser = {
+        cdp: undefined,
+        pid: undefined,
+        exit: async () => true,
+        stop: async () => undefined,
+        captureRecording: () => {
+          captureRecordingCalls += 1;
+          const stream = new PassThrough();
+          stream.end();
+          return { stream, stop: () => stream.destroy(), onError: () => undefined };
+        },
+        captureWindow: () => {
+          captureWindowCalls += 1;
+          const stream = new PassThrough();
+          stream.end();
+          return { stream, stop: () => stream.destroy(), onError: () => undefined };
+        },
+      };
+      unrecorded.session.browser = browser;
+      await recorded(
+        {
+          load: async () => [],
+          begin: async (recording) => void begun.push(recording.session),
+          finish: async () => 'finished',
+          sweep: async () => [],
+          partPath: (name) => join(run.path, `${name}.mp4.part`),
+        },
+        async (open) => {
+          open(unrecorded.session);
+          const win = browser.captureWindow();
+          win.stop();
+          unrecorded.close();
+        },
+      );
+      assert.equal(captureRecordingCalls, 0);
+      assert.equal(captureWindowCalls, 1);
+      assert.deepEqual(begun, []);
+    } finally {
+      await run.remove();
+    }
   });
 });

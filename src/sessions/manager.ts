@@ -65,6 +65,7 @@ export interface Session {
   client: string;
   purpose: Purpose;
   source: Source;
+  record: boolean;
   createdAt: number;
   lastActivity: number;
   state: 'starting' | 'ready' | 'saving' | 'closing' | 'closed';
@@ -143,6 +144,9 @@ export class SessionManager {
   displayOpener: DisplayOpener | undefined;
   agentDisplayOpener: DisplayOpener | undefined;
 
+  /** Overrides session workspace creation in component tests running without root chown privileges. */
+  workspaceCreator: typeof createWorkspace = createWorkspace;
+
   constructor(options: ManagerOptions) {
     this.#options = options;
     this.#slots = new Slots(options.sessionLimit);
@@ -210,10 +214,14 @@ export class SessionManager {
     session.lastActivity = Date.now();
   }
 
-  open(client: string, source: Source, purpose: Purpose = 'agent', signal?: AbortSignal, options?: { queueTimeoutMs?: number }): Promise<Session> {
+  open(client: string, source: Source, purpose: Purpose = 'agent', signal?: AbortSignal, options?: { queueTimeoutMs?: number; record?: boolean }): Promise<Session> {
     if (this.#stopping) return Promise.reject(shuttingDown());
+    const record = purpose === 'sign_in' ? false : (options?.record ?? true);
     const label = sourceLabel({ purpose, source });
     const provider = sessionProvider(source);
+    if (!record && purpose !== 'sign_in' && !provider) {
+      return Promise.reject(new BrowserctlError('invalid_request', 'managed sessions cannot skip recording'));
+    }
     return inSpan('browserctl.session.open', { 'browserctl.session.source': label, ...(provider && { 'browserctl.provider': provider }) }, async (span) => {
       // An unknown profile fails before the request waits for a place.
       if (source.kind === 'profile') await this.#options.profiles.get(source.profile);
@@ -252,6 +260,7 @@ export class SessionManager {
         client,
         purpose,
         source,
+        record,
         createdAt: Date.now(),
         lastActivity: Date.now(),
         state: 'starting',
@@ -271,7 +280,7 @@ export class SessionManager {
       try {
         await killUserProcesses(users.browserUid);
         await killUserProcesses(users.sessionUid);
-        session.workspace = await createWorkspace(this.#options.workDirectory, id, users);
+        session.workspace = await this.workspaceCreator(this.#options.workDirectory, id, users);
         await this.#startBrowser(session, attachment && (signal ? AbortSignal.any([attachment.signal, signal]) : attachment.signal));
       } catch (error) {
         this.#pendingCloses.delete(session);
@@ -287,10 +296,11 @@ export class SessionManager {
         throw new BrowserctlError('browser_failed', 'the session closed while it opened');
       }
       session.state = 'ready';
+      session.lastActivity = Date.now();
       instrument().sessionsLive.add(1, { 'browserctl.session.source': label });
-      const provider = sessionProvider(source);
       await this.#options.audit.record(client, 'session.open', id, {
         source: label,
+        record: session.record,
         ...(source.kind === 'profile' && { profile: source.profile }),
         ...(provider && { provider }),
         ...(source.kind === 'provider' && source.browserSource?.type === 'profile' && { profile: source.browserSource.name }),

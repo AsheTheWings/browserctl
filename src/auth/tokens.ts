@@ -14,6 +14,7 @@ export interface ClientRecord {
   loopback?: true;
   stateless?: true;
   cdp?: true;
+  skipRecording?: true;
 }
 
 interface TokenFile {
@@ -54,7 +55,8 @@ export class TokenStore {
       (client.manageSessions === undefined || client.manageSessions === true) &&
       (client.loopback === undefined || client.loopback === true) &&
       (client.stateless === undefined || client.stateless === true) &&
-      (client.cdp === undefined || client.cdp === true);
+      (client.cdp === undefined || client.cdp === true) &&
+      (client.skipRecording === undefined || client.skipRecording === true);
     const nameable = (client: ClientRecord) => CLIENT_NAME.test(client.name) && !RESERVED_NAMES.has(client.name);
     if (
       !Array.isArray(clients) ||
@@ -167,6 +169,23 @@ export class TokenStore {
         if (client.name !== name) return client;
         const { cdp: _cdp, ...identity } = client;
         return { ...identity, ...(allowed && { cdp: true as const }) };
+      });
+      await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
+      this.#clients = clients;
+    });
+  }
+
+  canSkipRecording(name: string): boolean {
+    return this.#clients.some((client) => client.name === name && client.skipRecording === true);
+  }
+
+  setSkipRecording(name: string, allowed: boolean): Promise<void> {
+    return this.#serializer.run(async () => {
+      if (!this.has(name)) throw new BrowserctlError('not_found', `no client ${name}`);
+      const clients = this.#clients.map((client) => {
+        if (client.name !== name) return client;
+        const { skipRecording: _skipRecording, ...identity } = client;
+        return { ...identity, ...(allowed && { skipRecording: true as const }) };
       });
       await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
       this.#clients = clients;
