@@ -158,6 +158,7 @@ describe('agent MCP endpoint', () => {
         { ephemeral: true, wait_seconds: 61 }, { slot: 1 }, { profile: 'mail', slot: 1 },
         { ephemeral: true, provider: 'managed', slot: 1 }, { ephemeral: true, loopback_ports: [0] },
         { ephemeral: true, loopback_ports: [65536] }, { ephemeral: true, loopback_ports: Array.from({ length: 33 }, (_, i) => i + 1) },
+        { ephemeral: true, record: false }, { provider: 'example', record: false },
       ]) {
         assert.equal(validateOpen(input).valid, false, JSON.stringify(input));
       }
@@ -172,9 +173,19 @@ describe('agent MCP endpoint', () => {
         { source: { type: 'profile' } }, { source: profile, profile: 'mail' }, { source: profile, ephemeral: true },
         { source: existing }, { source: existing, provider: 'managed' }, { source: existing, provider: 'workstation', slot: 1 },
         { source: existing, provider: 'workstation', loopback_ports: [443] },
-        { source: { ...existing, name: 'a' }, provider: 'workstation' }]) {
+        { source: { ...existing, name: 'a' }, provider: 'workstation' },
+        { source: ephemeral, provider: 'example', record: false },
+      ]) {
         assert.equal(validateOpen(input).valid, false, JSON.stringify(input));
       }
+      assert.match(
+        (await client.call('session_open', { provider: 'example', record: false })).text,
+        /give only profile, ephemeral, provider, slot, wait_seconds, or loopback_ports/,
+      );
+      assert.match(
+        (await client.call('session_open', { source: ephemeral, provider: 'example', record: false })).text,
+        /source accepts only provider, slot, wait_seconds, and loopback_ports alongside it/,
+      );
       for (const input of [{ source: existing }, { source: existing, provider: 'managed' }, { source: existing, provider: 'workstation', slot: 1 }]) {
         assert.match((await client.call('session_open', input)).text, /requires an explicit attach provider without a slot/);
       }

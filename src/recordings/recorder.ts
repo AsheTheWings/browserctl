@@ -71,7 +71,7 @@ export class Recorder {
     this.#sweeper = setInterval(() => void this.#sweep(), SWEEP_INTERVAL_MS);
     this.#sweeper.unref();
     this.#options.sessions.onOpen((session) => {
-      if (session.purpose === 'sign_in') return;
+      if (session.purpose === 'sign_in' || session.record === false) return;
       // A recording that fails ends alone; its session stays open.
       const recording = this.#record(session).catch(() => failed(session.id));
       this.#active.add(recording);

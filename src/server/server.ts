@@ -312,6 +312,14 @@ export class BrowserctlServer {
       await this.audit.record(ADMIN_CLIENT, 'token.cdp', client, { allowed: args.allowed });
       return { name: client, allowed: args.allowed };
     });
+    this.admin.handle('tokens.skip_recording', async (args) => {
+      const client = name(args);
+      if (typeof args.allowed !== 'boolean') throw new BrowserctlError('invalid_request', 'allowed must be true or false');
+      await this.tokens.setSkipRecording(client, args.allowed);
+      if (!args.allowed) await this.api.closeClientUnrecorded(client);
+      await this.audit.record(ADMIN_CLIENT, 'token.skip_recording', client, { allowed: args.allowed });
+      return { name: client, allowed: args.allowed };
+    });
     this.admin.handle('tokens.revoke', async (args) => {
       const client = name(args);
       await this.tokens.revoke(client);

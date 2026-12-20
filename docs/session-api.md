@@ -17,6 +17,17 @@ Requests send `Authorization: Bearer <token>`. Missing or invalid tokens answer
 not receive `cdp` access. Denying `cdp` access or revoking the token closes the
 client's active API sessions and revokes their CDP capability URLs at once.
 
+Clients that lease sessions from external browser providers can additionally be
+granted permission to skip session recording:
+
+```sh
+node bin/browserctl.ts admin tokens skip-recording <name> allow
+node bin/browserctl.ts admin tokens skip-recording <name> deny
+```
+
+Denying `skip-recording` closes any active unrecorded API sessions owned by
+that client at once.
+
 ## Endpoints
 
 | Method and path | Behavior |
@@ -38,8 +49,14 @@ answer `404`.
   `{"type":"existing"}` (requires an explicit attach `provider`)
 - Shorthand forms: `ephemeral: true`, `profile: "<name>"`, or `provider: "<name>"`
 - Optional `slot` (external lease providers), `wait_seconds` (`0`–`60` to wait
-  for a managed slot when full), and `loopback_ports` (up to 32 TCP ports on
-  `127.0.0.1`; requires `browserctl admin tokens loopback <name> allow`)
+  for a managed slot when full), `loopback_ports` (up to 32 TCP ports on
+  `127.0.0.1`; requires `browserctl admin tokens loopback <name> allow`), and
+  `record` (boolean, defaults to `true`).
+- Passing `record: false` skips video recording on an external provider session
+  while preserving on-demand dashboard live viewing. It requires
+  `browserctl admin tokens skip-recording <name> allow` (`403 unauthorized`
+  without the grant) and is refused with `400 invalid_request` for local
+  `managed` sessions. MCP `session_open` does not accept `record`.
 
 When no slot is available, `POST /v1/sessions` answers `503` with `error:
 "capacity"`, `errorClass: "capacity"`, `provider`, `capacity` when known, and

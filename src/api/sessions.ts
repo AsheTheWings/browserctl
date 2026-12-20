@@ -61,6 +61,12 @@ export class SessionApiEndpoint {
     await Promise.all(owned.map((entry) => this.#options.sessions.close(entry.session, reason)));
   }
 
+  /** Close every unrecorded API-leased session owned by a client, such as when skip-recording is denied. */
+  async closeClientUnrecorded(client: string, reason: CloseReason = 'closed'): Promise<void> {
+    const owned = [...this.#sessions.values()].filter((entry) => entry.session.client === client && !entry.session.record);
+    await Promise.all(owned.map((entry) => this.#options.sessions.close(entry.session, reason)));
+  }
+
   #route(method: string | undefined, pathname: string): { operation: ApiOperation; id?: string; allow?: string } {
     if (pathname === PREFIX) {
       if (method === 'GET') return { operation: 'sessions.list' };
@@ -108,6 +114,7 @@ export class SessionApiEndpoint {
       ...(session.source.kind === 'profile' && { profile: session.source.profile, revision: session.revision }),
       ...(session.source.kind === 'provider' && session.source.browserSource?.type === 'profile' && { profile: session.source.browserSource.name }),
       provider,
+      record: session.record,
       state: session.state,
       created_at: new Date(session.createdAt).toISOString(),
       last_activity: new Date(session.lastActivity).toISOString(),
@@ -174,7 +181,24 @@ export class SessionApiEndpoint {
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
       throw new BrowserctlError('invalid_request', 'request body must be a JSON object');
     }
-    const { source, waitSeconds, loopbackPorts } = await resolveSessionSource(parsed as Record<string, unknown>, providers, profiles);
+    const body = { ...(parsed as Record<string, unknown>) };
+    let record = true;
+    if (body.record !== undefined) {
+      if (typeof body.record !== 'boolean') {
+        throw new BrowserctlError('invalid_request', 'record must be a boolean');
+      }
+      record = body.record;
+      delete body.record;
+    }
+    const { source, waitSeconds, loopbackPorts } = await resolveSessionSource(body, providers, profiles);
+    if (!record) {
+      if (!tokens.canSkipRecording(client)) {
+        return this.#fail(response, span, 403, 'unauthorized', 'this client cannot skip session recording');
+      }
+      if (!sessionProvider(source)) {
+        throw new BrowserctlError('invalid_request', 'managed sessions cannot skip recording');
+      }
+    }
     if (loopbackPorts.length > 0 && !tokens.canAccessLoopback(client)) {
       return this.#fail(response, span, 403, 'unauthorized', 'this client cannot allow loopback ports');
     }
@@ -186,7 +210,7 @@ export class SessionApiEndpoint {
     response.once('close', cancel);
     let session: Session;
     try {
-      session = await sessions.open(client, source, 'agent', abort.signal, { queueTimeoutMs: waitSeconds * 1000 });
+      session = await sessions.open(client, source, 'agent', abort.signal, { queueTimeoutMs: waitSeconds * 1000, record });
     } catch (error) {
       if (error instanceof BrowserctlError && error.errorClass === 'capacity') {
         span.setAttribute('error.type', 'capacity');
@@ -220,6 +244,10 @@ export class SessionApiEndpoint {
       await sessions.close(session, 'closed');
       return this.#fail(response, span, 403, 'unauthorized', 'this client cannot access the session CDP API');
     }
+    if (!record && !tokens.canSkipRecording(client)) {
+      await sessions.close(session, 'closed');
+      return this.#fail(response, span, 403, 'unauthorized', 'this client cannot skip session recording');
+    }
     if (abort.signal.aborted || session.state !== 'ready') {
       await sessions.close(session, 'closed');
       throw new BrowserctlError('browser_failed', 'the session closed while it opened');
@@ -243,6 +271,10 @@ export class SessionApiEndpoint {
     if (!tokens.canAccessCdp(client)) {
       await sessions.close(session, 'closed');
       return this.#fail(response, span, 403, 'unauthorized', 'this client cannot access the session CDP API');
+    }
+    if (!record && !tokens.canSkipRecording(client)) {
+      await sessions.close(session, 'closed');
+      return this.#fail(response, span, 403, 'unauthorized', 'this client cannot skip session recording');
     }
     if (abort.signal.aborted || session.state !== 'ready' || !this.#sessions.has(session.id)) {
       await sessions.close(session, 'closed');

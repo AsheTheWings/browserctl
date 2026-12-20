@@ -6,8 +6,12 @@ What does browserctl record, and how long does it keep it?
 
 The server records every agent session and every check session, whether its
 browser is managed or leased from a provider, for as long as the session is
-open. It never records a sign-in session or a browser it watches for
-another owner.
+open—except external-provider sessions opened via `POST /v1/sessions` with
+`record: false` by a client granted `skip-recording`. Local `managed` agent and
+check sessions and interactive MCP `session_open` sessions are always recorded.
+The server never records a sign-in session or a browser it watches for another
+owner. On-demand dashboard live viewing stays available for unrecorded
+external-provider sessions.
 
 A recording uses Chrome's page screencast, following the viewport of the
 page in use. It is H.264 video in an

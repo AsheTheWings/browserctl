@@ -131,6 +131,91 @@ describe('admin CLI and token store', () => {
     assert.equal(persisted.canAccessCdp('agent-a'), false);
   });
 
+  it('allows and denies skip-recording without rotating the client token and records audit events', async () => {
+    const { lines, output } = capture();
+    assert.equal(await main(['admin', 'tokens', 'skip-recording', 'agent-a', 'invalid'], environment, output), 2);
+    assert.equal(await main(['admin', 'tokens', 'skip-recording', 'missing', 'allow'], environment, output), 1);
+    assert.equal(await main(['admin', 'tokens', 'skip-recording', 'agent-a', 'allow'], environment, output), 0);
+    assert.equal(lines.out.at(-1), 'agent-a: skip recording allowed');
+    const persisted = new TokenStore(server.config.stateDirectory);
+    await persisted.load();
+    assert.equal(persisted.canSkipRecording('agent-a'), true);
+    assert.equal(await main(['admin', 'tokens', 'skip-recording', 'agent-a', 'deny'], environment, output), 0);
+    assert.equal(lines.out.at(-1), 'agent-a: skip recording denied');
+    await persisted.load();
+    assert.equal(persisted.canSkipRecording('agent-a'), false);
+    const records = (await server.audit.read()).filter((r) => r.action === 'token.skip_recording' && r.subject === 'agent-a');
+    assert.deepEqual(records.map((r) => r.detail?.allowed), [true, false]);
+
+    // Real SessionManager.open() refuses record: false on local managed sessions.
+    await assert.rejects(
+      () => server.sessions.open('agent-a', { kind: 'ephemeral' }, 'agent', undefined, { record: false }),
+      /managed sessions cannot skip recording/,
+    );
+
+    // End-to-end BrowserctlServer wiring: external session with record: false records audit detail, skips recording,
+    // and admin tokens skip-recording deny closes the active unrecorded API session immediately.
+    const apiToken = await server.tokens.create('agent-ext');
+    await server.tokens.setCdp('agent-ext', true);
+    await server.tokens.setSkipRecording('agent-ext', true);
+    const { fakeBrowser } = await import('../support/fake-cdp.ts');
+    const { ManagedTarget } = await import('../../src/browser/relay.ts');
+    const { mkdir } = await import('node:fs/promises');
+    const { workspacePaths } = await import('../../src/sessions/workspace.ts');
+    const origOpener = server.sessions.externalOpener;
+    const origWorkspaceCreator = server.sessions.workspaceCreator;
+    const fakedBrowsers: Array<ReturnType<typeof fakeBrowser>> = [];
+    server.sessions.workspaceCreator = async (workDir, id) => {
+      const paths = workspacePaths(workDir, id);
+      await mkdir(paths.root, { recursive: true });
+      return paths;
+    };
+    server.sessions.externalOpener = async () => {
+      const fb = fakeBrowser();
+      fakedBrowsers.push(fb);
+      return {
+        browser: { cdp: fb.cdp, pid: undefined, exit: async () => true, stop: async () => fb.close() },
+        target: new ManagedTarget(fb.cdp),
+      };
+    };
+    try {
+      const auth = { authorization: `Bearer ${apiToken}`, 'content-type': 'application/json' };
+      const res = await fetch(`http://127.0.0.1:${server.port}/v1/sessions`, {
+        method: 'POST',
+        headers: auth,
+        body: JSON.stringify({ provider: 'cloud', record: false }),
+      });
+      assert.equal(res.status, 201);
+      const opened = (await res.json()) as { id: string; record: boolean };
+      assert.equal(opened.record, false);
+      const openAudit = (await server.audit.read()).find((r) => r.action === 'session.open' && r.subject === opened.id);
+      assert.equal(openAudit?.detail?.record, false);
+      assert.equal(server.sessions.get(opened.id)?.record, false);
+
+      assert.equal(await main(['admin', 'tokens', 'skip-recording', 'agent-ext', 'deny'], environment, output), 0);
+      assert.equal(server.sessions.get(opened.id), undefined, 'admin deny closes active unrecorded API session');
+    } finally {
+      server.sessions.externalOpener = origOpener;
+      server.sessions.workspaceCreator = origWorkspaceCreator;
+      for (const fb of fakedBrowsers) fb.close();
+      await server.tokens.revoke('agent-ext');
+    }
+
+    // Malformed skipRecording value in tokens.json fails closed on load.
+    const badRun = await runDirectory();
+    try {
+      const { writeFile } = await import('node:fs/promises');
+      await writeFile(
+        join(badRun.path, 'tokens.json'),
+        JSON.stringify({ version: 1, clients: [{ name: 'agent-bad', sha256: '0'.repeat(64), createdAt: new Date().toISOString(), skipRecording: false }] }),
+      );
+      const badStore = new TokenStore(badRun.path);
+      await assert.rejects(() => badStore.load(), /malformed/);
+    } finally {
+      await badRun.remove();
+    }
+  });
+
   it('lists sessions and refuses invalid or unknown session close via admin CLI', async () => {
     const { lines, output } = capture();
     assert.equal(await main(['admin', 'sessions', 'list'], environment, output), 0);
