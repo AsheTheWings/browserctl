@@ -12,6 +12,7 @@ import {
   AlertDialogFooter,
   AlertDialogHeader,
   AlertDialogTitle,
+  useAlertDialogContainer,
 } from './ui/alert-dialog.tsx';
 import { Button } from './ui/button.tsx';
 import { Card } from './ui/card.tsx';
@@ -202,17 +203,57 @@ export function Providers({ rows }: { rows: State['providers'] }) {
 
 const PROFILE_TABS = [['revisions', 'Revisions'], ['notes', 'Notes'], ['checks', 'Sign-in checks']] as const;
 const PROFILE_NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
+const providerLabel = (name: string) => name === 'managed' ? 'Managed' : name;
 
-function ProfilePanel({ profile, signInState, tasks, change, open }: {
-  profile: State['profiles'][number]; signInState?: string; tasks: State['tasks']; change: Change; open: (preview: Preview) => void;
+function MoveDestinationSelect({
+  id,
+  value,
+  options,
+  disabled,
+  onValueChange,
+}: {
+  id: string;
+  value: string;
+  options: string[];
+  disabled: boolean;
+  onValueChange: (value: string) => void;
+}) {
+  const container = useAlertDialogContainer();
+  return (
+    <div className="px-5 pb-4">
+      <label htmlFor={id} className="mb-1.5 block text-xs font-medium text-muted-foreground">Destination provider</label>
+      <Select value={value} onValueChange={onValueChange} disabled={disabled || options.length === 0}>
+        <SelectTrigger id={id} aria-label="Destination provider" className="w-full"><SelectValue /></SelectTrigger>
+        <SelectContent container={container}>
+          {options.map((name) => <SelectItem key={name} value={name}>{providerLabel(name)}</SelectItem>)}
+        </SelectContent>
+      </Select>
+    </div>
+  );
+}
+
+function ProfilePanel({ profile, signInState, compatibleProviders, tasks, change, open, onMoved }: {
+  profile: State['profiles'][number];
+  signInState?: string;
+  compatibleProviders: string[];
+  tasks: State['tasks'];
+  change: Change;
+  open: (preview: Preview) => void;
+  onMoved: (provider: string) => void;
 }) {
   const path = `/profiles/${segment(profile.name)}`;
   const id = useId();
+  const currentProvider = profile.provider ?? 'managed';
+  const moveTargets = compatibleProviders.filter((entry) => entry !== currentProvider);
+  const moveTargetsKey = moveTargets.join('\0');
   const [tab, setTab] = useState<(typeof PROFILE_TABS)[number][0]>('revisions');
   const [opening, setOpening] = useState(false);
   const [renaming, setRenaming] = useState(false);
   const [draftName, setDraftName] = useState(profile.name);
   const [renamingBusy, setRenamingBusy] = useState(false);
+  const [confirmMove, setConfirmMove] = useState(false);
+  const [moveTarget, setMoveTarget] = useState('');
+  const [moving, setMoving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const renameInput = useRef<HTMLInputElement>(null);
@@ -221,6 +262,12 @@ function ProfilePanel({ profile, signInState, tasks, change, open }: {
   useEffect(() => {
     setDraftName(profile.name);
   }, [profile.name]);
+
+  useEffect(() => {
+    if (!confirmMove) return;
+    const targets = moveTargetsKey ? moveTargetsKey.split('\0') : [];
+    if (!targets.includes(moveTarget)) setMoveTarget(targets[0] ?? '');
+  }, [confirmMove, moveTarget, moveTargetsKey]);
 
   useEffect(() => {
     if (!renaming) return;
@@ -261,6 +308,25 @@ function ProfilePanel({ profile, signInState, tasks, change, open }: {
     event.preventDefault();
     skipBlurCommit.current = true;
     await saveRename(draftName);
+  }
+
+  function openMove() {
+    if (!moveTargets.length) return;
+    setMoveTarget((current) => moveTargets.includes(current) ? current : moveTargets[0]!);
+    setConfirmMove(true);
+  }
+
+  async function handleMove() {
+    if (moving || !moveTargets.includes(moveTarget)) return;
+    setMoving(true);
+    try {
+      if (await change(`${path}/provider`, { provider: moveTarget })) {
+        setConfirmMove(false);
+        onMoved(moveTarget);
+      }
+    } finally {
+      setMoving(false);
+    }
   }
 
   async function handleDelete() {
@@ -347,9 +413,43 @@ function ProfilePanel({ profile, signInState, tasks, change, open }: {
         </div>
         <div className="flex flex-wrap gap-2">
           <Button size="xs" disabled={opening} onClick={() => void connect()}>{opening ? 'Connecting…' : 'Connect'}</Button>
+          {moveTargets.length > 0 && (
+            <Button
+              size="xs"
+              variant="outline"
+              disabled={moving || Boolean(signInState)}
+              title={signInState ? 'Save or discard the active sign-in session before moving' : undefined}
+              onClick={openMove}
+            >
+              Move
+            </Button>
+          )}
           <Button size="xs" variant="ghost" disabled={deleting} onClick={() => setConfirmDelete(true)}>Delete</Button>
         </div>
       </div>
+      <AlertDialog open={confirmMove} onOpenChange={(next) => { if (!moving) setConfirmMove(next); }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Move profile {profile.name}</AlertDialogTitle>
+            <AlertDialogDescription>
+              Move {profile.name} from {providerLabel(currentProvider)} to another compatible provider. Saved revisions, notes, and sign-in checks stay intact; future sign-ins, checks, and default sessions will use the destination provider.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <MoveDestinationSelect
+            id={`${id}-move-provider`}
+            value={moveTarget}
+            options={moveTargets}
+            disabled={moving}
+            onValueChange={setMoveTarget}
+          />
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={moving}>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="default" disabled={moving || !moveTargets.includes(moveTarget)} onClick={() => void handleMove()}>
+              {moving ? 'Moving…' : 'Move profile'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
       <AlertDialog open={confirmDelete} onOpenChange={(next) => { if (!deleting) setConfirmDelete(next); }}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -521,6 +621,10 @@ export function Profiles({ state, change, open }: { state: State; change: Change
   const [profileName, setProfileName] = useState('');
   const [busy, setBusy] = useState(false);
   const configured = state.providers.filter((entry) => entry.managedRuntime !== null);
+  const compatibleProviders = [
+    'managed',
+    ...configured.filter((entry) => entry.managedRuntime === 'ready').map((entry) => entry.name),
+  ];
   const configuredNames = new Set(configured.map((entry) => entry.name));
   const extraProviders = [...new Set(state.profiles.map((entry) => entry.provider ?? 'managed'))]
     .filter((name) => name !== 'managed' && !configuredNames.has(name))
@@ -573,7 +677,18 @@ export function Profiles({ state, change, open }: { state: State; change: Change
       {visible.length
         ? visible.map((profile) => {
           const signInState = state.sessions.find((session) => session.purpose === 'sign_in' && session.profile === profile.name)?.state;
-          return <ProfilePanel key={profile.name} profile={profile} signInState={signInState} tasks={state.tasks} change={change} open={open} />;
+          return (
+            <ProfilePanel
+              key={profile.name}
+              profile={profile}
+              signInState={signInState}
+              compatibleProviders={compatibleProviders}
+              tasks={state.tasks}
+              change={change}
+              open={open}
+              onMoved={selectProvider}
+            />
+          );
         })
         : <EmptyMessage fill>No profiles yet.</EmptyMessage>}
     </div>

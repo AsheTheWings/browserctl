@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, type ComponentProps, type ReactNode } from 'react';
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { Button } from './button.tsx';
 import { cn } from './utils.ts';
 
@@ -10,6 +10,11 @@ interface AlertDialogContextValue {
 }
 
 const Context = createContext<AlertDialogContextValue | null>(null);
+const PortalContainerContext = createContext<HTMLElement | null>(null);
+
+export function useAlertDialogContainer(): HTMLElement | null {
+  return useContext(PortalContainerContext);
+}
 
 function useAlertDialog(): AlertDialogContextValue {
   const value = useContext(Context);
@@ -41,12 +46,17 @@ export function AlertDialogContent({
 }: ComponentProps<'dialog'>) {
   const { open, onOpenChange, titleId, descriptionId } = useAlertDialog();
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const [container, setContainer] = useState<HTMLElement | null>(null);
 
   useLayoutEffect(() => {
+    if (!open) {
+      setContainer(null);
+      return;
+    }
     const dialog = dialogRef.current;
     if (!dialog) return;
-    if (open && !dialog.open) dialog.showModal();
-    else if (!open && dialog.open) dialog.close();
+    setContainer(dialog);
+    if (!dialog.open) dialog.showModal();
   }, [open]);
 
   useEffect(() => {
@@ -73,12 +83,14 @@ export function AlertDialogContent({
         if (event.target === dialogRef.current) onOpenChange(false);
       }}
       className={cn(
-        'fixed inset-0 z-50 m-auto w-[calc(100vw-2rem)] max-w-md overflow-hidden rounded-xl border bg-card p-0 text-card-foreground shadow-lg outline-none backdrop:bg-black/55',
+        'fixed inset-0 z-50 m-auto w-[calc(100vw-2rem)] max-w-md overflow-visible rounded-xl border bg-card p-0 text-card-foreground shadow-lg outline-none backdrop:bg-black/55',
         className,
       )}
       {...props}
     >
-      {children}
+      <PortalContainerContext.Provider value={container}>
+        {children}
+      </PortalContainerContext.Provider>
     </dialog>
   );
 }
@@ -121,7 +133,7 @@ export function AlertDialogFooter({ className, ...props }: ComponentProps<'div'>
   return (
     <div
       data-slot="alert-dialog-footer"
-      className={cn('flex flex-wrap items-center justify-end gap-2 border-t bg-secondary/45 px-5 py-3', className)}
+      className={cn('flex flex-wrap items-center justify-end gap-2 rounded-b-xl border-t bg-secondary/45 px-5 py-3', className)}
       {...props}
     />
   );
