@@ -416,7 +416,7 @@ describe('dashboard', () => {
     }
   });
 
-  it('catches up to the live edge and disconnects the expanded window viewer when its session closes', async () => {
+  it('catches up to the live edge and closes the expanded window viewer when its session closes', async () => {
     const agent = await server.sessions.open('agent-a', { kind: 'ephemeral' });
     try {
       const viewer = await server.sessions.open('viewer', { kind: 'ephemeral' }, 'check');
@@ -457,7 +457,7 @@ describe('dashboard', () => {
             return !video.paused && video.buffered.end(video.buffered.length - 1) - video.currentTime < 1.5;
           }, null, { timeout: 10_000 });
 
-          // Pause while a fresh buffer accumulates and close the session; the expanded viewer disconnects even before buffered video drains.
+          // Pause while a fresh buffer accumulates and close the session; the expanded viewer closes even before buffered video drains.
           await page.evaluate(() => {
             const video = document.querySelector('dialog video') as HTMLVideoElement;
             video.pause();
@@ -468,12 +468,7 @@ describe('dashboard', () => {
             return video.buffered.end(video.buffered.length - 1) - video.currentTime >= 2;
           }, null, { timeout: 15_000 });
           await server.sessions.close(agent, 'closed');
-          await dialog.getByRole('status').filter({ hasText: 'Browser window disconnected.' }).waitFor({ timeout: 6_000 });
-          const state = await page.evaluate(() => {
-            const video = document.querySelector('dialog video') as HTMLVideoElement | null;
-            return { paused: video?.paused, src: video?.getAttribute('src') };
-          });
-          assert.deepEqual(state, { paused: true, src: null });
+          await dialog.waitFor({ state: 'hidden', timeout: 6_000 });
         } finally {
           await browser.close();
         }

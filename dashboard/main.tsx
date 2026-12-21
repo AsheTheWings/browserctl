@@ -155,6 +155,11 @@ function Workspace() {
     }
   }, []);
 
+  const closeEndedPreview = useCallback(() => {
+    setPreview(undefined);
+    void refresh();
+  }, [refresh]);
+
   useEffect(() => {
     const navigate = () => setPage(currentPage());
     addEventListener('hashchange', navigate);
@@ -234,6 +239,7 @@ function Workspace() {
           ended={isPreviewEnded(preview, data)}
           takeover={data?.sessions.find((session) => session.id === preview.id)?.takeover}
           close={closePreview}
+          onStreamEnded={closeEndedPreview}
           change={mutate}
         />
       )}

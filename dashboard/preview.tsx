@@ -53,8 +53,10 @@ export function isPreviewEnded(preview: Preview, state: State | undefined): bool
   return (!session || session.state !== 'ready') && !state.watched.some((entry) => entry.id === preview.id);
 }
 
-function Stream({ id, focused = false, ended = false }: { id: string; focused?: boolean; ended?: boolean }) {
+function Stream({ id, focused = false, ended = false, onEnded }: { id: string; focused?: boolean; ended?: boolean; onEnded?: () => void }) {
   const image = useRef<HTMLImageElement>(null);
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
   const [frames, setFrames] = useState<'waiting' | 'live' | 'closed'>(() => (ended ? 'closed' : 'waiting'));
   useEffect(() => {
     if (ended) {
@@ -76,7 +78,12 @@ function Stream({ id, focused = false, ended = false }: { id: string; focused?: 
         setFrames('live');
       }
     };
-    connection.onclose = () => { if (!closed) setFrames('closed'); };
+    connection.onclose = () => {
+      if (!closed) {
+        setFrames('closed');
+        onEndedRef.current?.();
+      }
+    };
     return () => {
       closed = true;
       connection.close();
@@ -119,8 +126,10 @@ export function BrowserTile({ preview, description, open }: {
   );
 }
 
-function Vnc({ id, ended = false }: { id: string; ended?: boolean }) {
+function Vnc({ id, ended = false, onEnded }: { id: string; ended?: boolean; onEnded?: () => void }) {
   const host = useRef<HTMLDivElement>(null);
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
   const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>(() => (ended ? 'disconnected' : 'connecting'));
   useLayoutEffect(() => {
     host.current?.focus({ preventScroll: true });
@@ -147,7 +156,11 @@ function Vnc({ id, ended = false }: { id: string; ended?: boolean }) {
           if (active) view.focus({ preventScroll: true });
         });
       });
-      view.addEventListener('disconnect', () => { if (active) setStatus('disconnected'); });
+      view.addEventListener('disconnect', () => {
+        if (!active) return;
+        setStatus('disconnected');
+        onEndedRef.current?.();
+      });
       connection = view;
     }).catch(() => { if (active) setStatus('disconnected'); });
     return () => { active = false; connection?.disconnect(); };
@@ -164,8 +177,10 @@ function Vnc({ id, ended = false }: { id: string; ended?: boolean }) {
   );
 }
 
-function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
+function WindowVideo({ id, ended = false, onEnded }: { id: string; ended?: boolean; onEnded?: () => void }) {
   const player = useRef<HTMLVideoElement>(null);
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
   const [status, setStatus] = useState<'connecting' | 'connected' | 'disconnected'>(() => (ended ? 'disconnected' : 'connecting'));
   useEffect(() => {
     const video = player.current;
@@ -208,18 +223,23 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
         objectUrl = undefined;
       }
     };
-    const disconnect = () => {
+    const disconnect = (streamEnded = false) => {
       if (disposed) return;
       disposed = true;
       controller.abort();
       void reader?.cancel().catch(() => undefined);
       teardownMedia();
       setStatus('disconnected');
+      if (streamEnded) onEndedRef.current?.();
+    };
+    const onVideoEnded = () => {
+      disconnect(true);
     };
 
     video.addEventListener('timeupdate', catchUp);
     video.addEventListener('playing', catchUp);
     video.addEventListener('loadedmetadata', onLoadedMetadata);
+    video.addEventListener('ended', onVideoEnded);
     document.addEventListener('visibilitychange', onVisibilityChange);
 
     if (typeof MediaSource === 'undefined') {
@@ -235,7 +255,7 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
         try {
           const response = await fetch(url, { signal: controller.signal });
           if (disposed) return;
-          if (!response.ok || !response.body) return disconnect();
+          if (!response.ok || !response.body) return disconnect(response.status === 404);
           await opened;
           if (disposed || mediaSource.readyState !== 'open') return;
           reader = response.body.getReader();
@@ -244,17 +264,17 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
           while (!disposed) {
             const { done, value } = await reader.read();
             if (disposed) return;
-            if (done) return disconnect();
+            if (done) return disconnect(true);
             if (!value || value.byteLength === 0) continue;
             let chunk: Uint8Array<ArrayBuffer>;
             if (!sourceBuffer) {
               initBytes = concatBytes(initBytes, value);
               const mime = avc1MimeType(initBytes);
               if (!mime) {
-                if (initBytes.byteLength > MAX_INIT_BYTES) return disconnect();
+                if (initBytes.byteLength > MAX_INIT_BYTES) return disconnect(false);
                 continue;
               }
-              if (!MediaSource.isTypeSupported(mime) || mediaSource.readyState !== 'open') return disconnect();
+              if (!MediaSource.isTypeSupported(mime) || mediaSource.readyState !== 'open') return disconnect(false);
               sourceBuffer = mediaSource.addSourceBuffer(mime);
               sourceBuffer.mode = 'segments';
               chunk = initBytes;
@@ -286,7 +306,7 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
                   if (disposed || mediaSource.readyState !== 'open') return;
                   sourceBuffer.appendBuffer(chunk);
                 } else {
-                  return disconnect();
+                  return disconnect(false);
                 }
               } else {
                 throw error;
@@ -296,7 +316,7 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
             catchUp();
           }
         } catch {
-          disconnect();
+          disconnect(true);
         }
       })();
     }
@@ -308,6 +328,7 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
       video.removeEventListener('timeupdate', catchUp);
       video.removeEventListener('playing', catchUp);
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
+      video.removeEventListener('ended', onVideoEnded);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       teardownMedia();
     };
@@ -315,7 +336,7 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
   return (
     <div className="relative viewer-window-stage">
       <video ref={player} aria-label="Live browser window" className="viewer-window" autoPlay muted playsInline
-        onPlaying={() => { if (!ended) setStatus('connected'); }} onError={() => setStatus('disconnected')} onEnded={() => setStatus('disconnected')} />
+        onPlaying={() => { if (!ended) setStatus('connected'); }} onError={() => setStatus('disconnected')} />
       {status !== 'connected' && (
         <div role="status" className="absolute inset-0 flex items-center justify-center gap-2 bg-card text-sm text-muted-foreground">
           {status === 'connecting' && <LoaderCircle size={16} className="motion-safe:animate-spin" aria-hidden />}
@@ -326,11 +347,12 @@ function WindowVideo({ id, ended = false }: { id: string; ended?: boolean }) {
   );
 }
 
-export function Viewer({ preview, ended = false, takeover, close, change }: {
+export function Viewer({ preview, ended = false, takeover, close, onStreamEnded, change }: {
   preview: Preview;
   ended?: boolean;
   takeover?: boolean;
   close: () => void;
+  onStreamEnded?: () => void;
   change: (path: string) => Promise<unknown>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -352,6 +374,11 @@ export function Viewer({ preview, ended = false, takeover, close, change }: {
   inControlRef.current = inControl;
   const endedRef = useRef(ended);
   endedRef.current = ended;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+  const closedRef = useRef(false);
+  const onStreamEndedRef = useRef(onStreamEnded);
+  onStreamEndedRef.current = onStreamEnded;
   const changeRef = useRef(change);
   changeRef.current = change;
 
@@ -365,10 +392,26 @@ export function Viewer({ preview, ended = false, takeover, close, change }: {
     void changeRef.current(`/sessions/${segment(preview.id)}/takeover/release`).catch(() => undefined);
   }, [preview.id]);
 
-  const handleClose = useCallback(() => {
+  const finishClose = useCallback((streamEnded = false) => {
+    if (closedRef.current) return;
+    closedRef.current = true;
     releaseOnExit();
-    close();
+    if (streamEnded && onStreamEndedRef.current) onStreamEndedRef.current();
+    else close();
   }, [releaseOnExit, close]);
+
+  const handleClose = useCallback(() => {
+    finishClose(false);
+  }, [finishClose]);
+
+  const autoClose = useCallback(() => {
+    if (busyRef.current) return;
+    finishClose(true);
+  }, [finishClose]);
+
+  useEffect(() => {
+    if (ended) autoClose();
+  }, [ended, autoClose]);
 
   useEffect(() => releaseOnExit, [releaseOnExit]);
 
@@ -445,6 +488,7 @@ export function Viewer({ preview, ended = false, takeover, close, change }: {
     try {
       await change(`/sessions/${segment(preview.id)}/${action}`);
       preview.onFinished?.();
+      closedRef.current = true;
       close();
     } catch (error) {
       setActionError(errorMessage(error));
@@ -535,9 +579,9 @@ export function Viewer({ preview, ended = false, takeover, close, change }: {
               <video aria-label="Session recording" src={`${apiPath}/recordings/${segment(preview.id)}/video`} controls autoPlay playsInline />
             </div>
           )}
-          {preview.view === 'screencast' && <Stream id={preview.id} focused ended={ended} />}
-          {preview.view === 'vnc' && <Vnc id={preview.id} ended={ended} />}
-          {preview.view === 'window' && (inControl ? <Vnc id={preview.id} ended={ended} /> : <WindowVideo id={preview.id} ended={ended} />)}
+          {preview.view === 'screencast' && <Stream id={preview.id} focused ended={ended} onEnded={autoClose} />}
+          {preview.view === 'vnc' && <Vnc id={preview.id} ended={ended} onEnded={autoClose} />}
+          {preview.view === 'window' && (inControl ? <Vnc id={preview.id} ended={ended} onEnded={autoClose} /> : <WindowVideo id={preview.id} ended={ended} onEnded={autoClose} />)}
           {!fullscreen && actionError && <p role="alert" className="pointer-events-none absolute inset-x-2 bottom-2 mx-auto w-fit max-w-[calc(100%-1rem)] rounded-md border border-destructive/30 bg-card px-3 py-2 text-xs text-destructive shadow-sm">{actionError}</p>}
         </div>
       </div>
