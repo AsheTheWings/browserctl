@@ -19,9 +19,14 @@ function SelectTrigger({ children, className, ...props }: ComponentProps<typeof 
   );
 }
 
-function SelectContent({ children, className, ...props }: ComponentProps<typeof SelectPrimitive.Content>) {
+function SelectContent({
+  children,
+  className,
+  container,
+  ...props
+}: ComponentProps<typeof SelectPrimitive.Content> & { container?: HTMLElement | null }) {
   return (
-    <SelectPrimitive.Portal>
+    <SelectPrimitive.Portal container={container}>
       <SelectPrimitive.Content
         data-slot="select-content"
         position="popper"
