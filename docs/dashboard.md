@@ -151,6 +151,12 @@ is configured, use the dropdown next to **Create profile** to choose which
 runtime owns new profiles and to filter profiles by provider. Profiles on a
 managed runtime provider share the same store, revisions, notes, sign-in
 checks, and interactive 1920 × 1080 noVNC sign-in viewer as local profiles.
+When another compatible provider is ready, select **Move** on a profile card
+(or run `browserctl admin profiles move <name> <provider>`) to reassign the
+profile to `managed` or a ready managed runtime provider. Moving keeps all
+revisions, notes, and sign-in checks intact and switches future sign-ins,
+service checks, and default sessions to the destination provider; save or
+discard any active sign-in session on the profile first.
 
 Each managed profile card has **Revisions**, **Notes**, and **Sign-in checks** tabs.
 Only **Revisions** can grow the card. **Notes** and **Sign-in checks** scroll

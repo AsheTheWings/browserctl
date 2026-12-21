@@ -190,6 +190,28 @@ export class ProfileStore {
     );
   }
 
+  /** Reassign a profile to another compatible runtime provider; managed omits the stored field. */
+  setProvider(
+    name: string,
+    provider?: string,
+    beforeChange?: (profile: Profile) => void,
+  ): Promise<{ profile: Profile; previous: string; changed: boolean }> {
+    if (provider !== undefined && provider !== MANAGED_PROVIDER && !PROFILE_NAME.test(provider)) {
+      return Promise.reject(new BrowserctlError('invalid_request', 'a provider name is lower-case letters, digits, and hyphens'));
+    }
+    const target = !provider || provider === MANAGED_PROVIDER ? MANAGED_PROVIDER : provider;
+    return this.#lock(name).run(async () => {
+      const profile = await this.get(name);
+      const previous = profileProvider(profile);
+      if (previous === target) return { profile, previous, changed: false };
+      beforeChange?.(profile);
+      if (target === MANAGED_PROVIDER) delete profile.provider;
+      else profile.provider = target;
+      await this.#save(profile);
+      return { profile, previous, changed: true };
+    });
+  }
+
   /** Apply a change to a profile's metadata under its lock. */
   update(name: string, change: (profile: Profile) => void): Promise<Profile> {
     return this.#lock(name).run(async () => {

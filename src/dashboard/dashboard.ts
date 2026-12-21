@@ -11,6 +11,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer, type WebSocket } from 'ws';
 import type { AuditLog } from '../audit.ts';
 import { BrowserctlError } from '../errors.ts';
+import { moveProfileProvider, validateManagedProvider } from '../profiles/move.ts';
 import { profileProvider, type ProfileStore } from '../profiles/store.ts';
 import type { Providers } from '../providers/external.ts';
 import { MANAGED_PROVIDER, SOURCE_TYPES } from '../providers/sources.ts';
@@ -111,6 +112,10 @@ export class Dashboard {
     });
     router.route(PREFIX, (request, response, url) => this.#handle(request, response, url));
     router.upgrade(`${PREFIX}/ws`, (request, socket, head, url) => this.#upgrade(request, socket, head, url));
+  }
+
+  hasOpeningSignIn(profile: string): boolean {
+    return this.#openingSignIns.has(profile);
   }
 
   async stop(): Promise<void> {
@@ -388,18 +393,25 @@ export class Dashboard {
       case 'POST profiles': {
         let provider: string | undefined;
         if (body.provider !== undefined) {
-          provider = text('provider');
-          if (provider === MANAGED_PROVIDER) provider = undefined;
-          else {
-            const state = providers.managedRuntimeState(provider);
-            if (state === null) throw new BrowserctlError('invalid_request', `provider ${provider} is not a compatible managed runtime`);
-            if (state === 'unavailable') throw new BrowserctlError('provider_unreachable', `provider ${provider} is unavailable`);
-            if (state === 'incompatible') throw new BrowserctlError('provider_error', `provider ${provider} is not compatible with this server runtime`);
-          }
+          provider = validateManagedProvider(providers, text('provider'));
         }
         const profile = await profiles.create(text('name'), client, provider);
         await audit.record(client, 'profile.create', profile.name, ...(provider ? [{ provider }] : []));
         return { status: 201, body: { name: profile.name, provider: profileProvider(profile) } };
+      }
+      case 'POST profiles/:/provider': {
+        if (Object.keys(body).some((key) => key !== 'provider')) {
+          throw new BrowserctlError('invalid_request', 'give only provider');
+        }
+        return {
+          body: await moveProfileProvider({
+            profiles,
+            providers,
+            sessions,
+            audit,
+            hasOpeningSignIn: (profile) => this.#openingSignIns.has(profile),
+          }, name, text('provider'), client),
+        };
       }
       case 'POST profiles/:/rename': {
         const nextName = text('name');

@@ -8,15 +8,18 @@ import { join } from 'node:path';
 import { it } from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
 import { isDisplayBrowser, isRecordingBrowser, isWindowBrowser } from '../../src/browser/display.ts';
+import { main } from '../../src/cli.ts';
 import { COOKIE } from '../../src/dashboard/auth.ts';
 import { bridgeRemoteVnc } from '../../src/dashboard/vnc.ts';
 import { packRevision, unpackRevision } from '../../src/profiles/archive.ts';
 import { Recorder } from '../../src/recordings/recorder.ts';
 import { BrowserctlServer } from '../../src/server/server.ts';
+import { resolveSessionSource } from '../../src/sessions/source.ts';
+import { workspacePaths } from '../../src/sessions/workspace.ts';
 import type { Session } from '../../src/sessions/manager.ts';
 import { OWNER_ID } from '../support/github.ts';
 import { eventually } from '../support/processes.ts';
-import { runDirectory, testConfig } from '../support/server.ts';
+import { adminEnvironment, runDirectory, testConfig } from '../support/server.ts';
 import { assertCataloged, memoryTelemetry } from '../support/telemetry.ts';
 
 function localChromeMajor(): number {
@@ -477,6 +480,289 @@ it('suppresses lease heartbeats while a remote sign-in saveArchive is in flight'
     await server?.stop();
     provider.closeAllConnections();
     await new Promise<void>((resolve) => provider.close(() => resolve()));
+    await run.remove();
+  }
+});
+
+it('moves profiles between compatible providers and enforces compatibility, auth, and sign-in guards', { timeout: 20_000 }, async () => {
+  const run = await runDirectory();
+  const token = Buffer.alloc(32, 11).toString('base64url');
+  const tokenFile = join(run.path, 'runtime-token');
+  await writeFile(tokenFile, token, { mode: 0o600 });
+
+  const makeMockProvider = (handler: (path: string) => { status: number; body: unknown }) =>
+    createServer((request, response) => {
+      const send = (status: number, body: unknown) => response.writeHead(status, { 'content-type': 'application/json' }).end(JSON.stringify(body));
+      if (request.headers.authorization !== `Bearer ${token}`) return send(401, { error: 'unauthorized' });
+      const result = handler(request.url ?? '');
+      send(result.status, result.body);
+    });
+
+  let readyReachable = true;
+  const readyProvider = makeMockProvider((path) => {
+    if (!readyReachable) return { status: 500, body: { error: 'down' } };
+    if (path === '/status') {
+      return {
+        status: 200,
+        body: {
+          slots: [],
+          capabilities: {
+            cdp: 'lease',
+            sources: ['ephemeral', 'profile'],
+            profiles: [],
+            managedRuntime: {
+              version: 1,
+              platform: `${process.platform}-${process.arch}`,
+              chromeMajor: localChromeMajor(),
+              views: ['screencast', 'window'],
+              signIn: 'vnc',
+              recording: 'mp4',
+            },
+          },
+        },
+      };
+    }
+    return { status: 404, body: { error: 'not found' } };
+  });
+
+  const incompatibleProvider = makeMockProvider((path) => {
+    if (path === '/status') {
+      return {
+        status: 200,
+        body: {
+          slots: [],
+          capabilities: {
+            cdp: 'lease',
+            sources: ['ephemeral', 'profile'],
+            profiles: [],
+            managedRuntime: {
+              version: 1,
+              platform: 'darwin-arm64',
+              chromeMajor: localChromeMajor(),
+              views: ['screencast', 'window'],
+              signIn: 'vnc',
+              recording: 'mp4',
+            },
+          },
+        },
+      };
+    }
+    return { status: 404, body: { error: 'not found' } };
+  });
+
+  const attachProvider = makeMockProvider((path) =>
+    path === '/status' ? { status: 200, body: {} } : { status: 404, body: { error: 'not found' } },
+  );
+
+  await Promise.all([
+    new Promise<void>((resolve) => readyProvider.listen(0, '127.0.0.1', resolve)),
+    new Promise<void>((resolve) => incompatibleProvider.listen(0, '127.0.0.1', resolve)),
+    new Promise<void>((resolve) => attachProvider.listen(0, '127.0.0.1', resolve)),
+  ]);
+  const readyPort = (readyProvider.address() as AddressInfo).port;
+  const incompatiblePort = (incompatibleProvider.address() as AddressInfo).port;
+  const attachPort = (attachProvider.address() as AddressInfo).port;
+
+  let server: BrowserctlServer | undefined;
+  try {
+    server = new BrowserctlServer(testConfig(run.path, {
+      providers: [
+        { name: 'pool', leaseUrl: `http://127.0.0.1:${readyPort}`, tokenFile, managedRuntime: true },
+        { name: 'wrong-os', leaseUrl: `http://127.0.0.1:${incompatiblePort}`, tokenFile, managedRuntime: true },
+        { name: 'workstation', attachUrl: `http://127.0.0.1:${attachPort}`, tokenFile },
+      ],
+    }));
+    server.sessions.workspaceCreator = async (workDirectory, sessionId) => {
+      const paths = workspacePaths(workDirectory, sessionId);
+      await mkdir(paths.root, { recursive: true });
+      return paths;
+    };
+    server.sessions.externalOpener = async () => ({
+      browser: {
+        cdp: undefined,
+        pid: undefined,
+        exit: async () => true,
+        stop: async () => undefined,
+      },
+      target: undefined,
+    });
+    await server.start();
+    const base = `http://127.0.0.1:${server.port}`;
+    await server.providers.poll();
+
+    const cookie = await server.dashboardAuth.issue(OWNER_ID);
+    const origin = server.config.publicBaseUrl;
+    const call = async (path: string, body?: unknown, options?: { cookie?: string; origin?: string }) => {
+      const headers: Record<string, string> = { 'content-type': 'application/json' };
+      const resolvedCookie = options && 'cookie' in options ? options.cookie : `${COOKIE}=${cookie}`;
+      const resolvedOrigin = options && 'origin' in options ? options.origin : origin;
+      if (resolvedCookie) headers.cookie = resolvedCookie;
+      if (resolvedOrigin) headers.origin = resolvedOrigin;
+      const res = await fetch(`${base}/dashboard/api${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers,
+        ...(body !== undefined && { body: JSON.stringify(body) }),
+      });
+      return { status: res.status, body: await res.json() as any };
+    };
+
+    await server.profiles.create('portable', 'operator');
+    const sourceDir = join(run.path, 'rev-2');
+    await mkdir(sourceDir, { recursive: true });
+    await writeFile(join(sourceDir, 'Cookies'), 'cookie-bytes');
+    await server.profiles.addRevision('portable', sourceDir, 'operator');
+    await server.profiles.setNote('portable', 'operator', 'Move me cleanly', `github:${OWNER_ID}`);
+    await server.profiles.addService('portable', 'x', 'check-x');
+
+    // Authorization and origin checks.
+    assert.equal((await call('/profiles/portable/provider', { provider: 'pool' }, { cookie: undefined })).status, 401);
+    assert.equal((await call('/profiles/portable/provider', { provider: 'pool' }, { origin: 'https://untrusted.example' })).status, 403);
+
+    // Input and compatibility rejections.
+    assert.equal((await call('/profiles/portable/provider', {})).status, 400);
+    assert.equal((await call('/profiles/portable/provider', { provider: 42 })).status, 400);
+    assert.equal((await call('/profiles/portable/provider', { provider: 'pool', extra: true })).status, 400);
+    assert.equal((await call('/profiles/portable/provider', { provider: 'unknown' })).status, 400);
+    assert.equal((await call('/profiles/portable/provider', { provider: 'workstation' })).status, 400);
+    const incompatible = await call('/profiles/portable/provider', { provider: 'wrong-os' });
+    assert.equal(incompatible.status, 500);
+    assert.equal(incompatible.body.errorClass, 'provider_error');
+    assert.equal((await call('/profiles/missing/provider', { provider: 'pool' })).status, 404);
+
+    // Active agent session does not block moving a profile.
+    const agentSession = await server.sessions.open('agent-a', { kind: 'profile', profile: 'portable', runtime: 'pool' }, 'agent');
+    const moved = await call('/profiles/portable/provider', { provider: 'pool' });
+    assert.equal(moved.status, 200);
+    assert.deepEqual(moved.body, { name: 'portable', provider: 'pool' });
+    assert.equal(server.sessions.get(agentSession.id)?.state, 'ready');
+    await server.sessions.close(agentSession, 'closed');
+
+    // Revisions, notes, services, state, default source resolution, and audit record are preserved/updated.
+    const saved = await server.profiles.get('portable');
+    assert.equal(saved.provider, 'pool');
+    assert.equal(saved.current, '2');
+    assert.equal(saved.notes?.operator?.text, 'Move me cleanly');
+    assert.deepEqual(saved.services, [{ name: 'x', task: 'check-x' }]);
+    assert.equal(await readFile(join(server.profiles.revisionPath('portable', '2'), 'Cookies'), 'utf8'), 'cookie-bytes');
+    const resolved = await resolveSessionSource({ profile: 'portable' }, server.providers, server.profiles);
+    assert.deepEqual(resolved.source, { kind: 'profile', profile: 'portable', runtime: 'pool' });
+    const state = await call('/state');
+    assert.equal(state.body.profiles.find((entry: { name: string }) => entry.name === 'portable')?.provider, 'pool');
+
+    // Moving to the current provider is a no-op with no extra audit record, including under concurrent requests.
+    const moveAuditsBefore = (await server.audit.read()).filter((entry) => entry.action === 'profile.move');
+    assert.equal(moveAuditsBefore.length, 1);
+    assert.deepEqual(moveAuditsBefore[0]?.detail, { from: 'managed', to: 'pool' });
+    const noop = await call('/profiles/portable/provider', { provider: 'pool' });
+    assert.equal(noop.status, 200);
+    assert.deepEqual(noop.body, { name: 'portable', provider: 'pool' });
+    assert.equal((await server.audit.read()).filter((entry) => entry.action === 'profile.move').length, 1);
+
+    // Concurrent moves to the same target serialize without duplicate audit entries; alternating targets keep accurate from/to.
+    const concurrentSame = await Promise.all([
+      call('/profiles/portable/provider', { provider: 'managed' }),
+      call('/profiles/portable/provider', { provider: 'managed' }),
+    ]);
+    assert.deepEqual(concurrentSame.map((res) => res.status), [200, 200]);
+    const sameAudits = (await server.audit.read()).filter((entry) => entry.action === 'profile.move');
+    assert.equal(sameAudits.length, 2);
+    assert.deepEqual(sameAudits[1]?.detail, { from: 'pool', to: 'managed' });
+
+    const concurrentAlt = await Promise.all([
+      call('/profiles/portable/provider', { provider: 'pool' }),
+      call('/profiles/portable/provider', { provider: 'managed' }),
+    ]);
+    assert.deepEqual(concurrentAlt.map((res) => res.status), [200, 200]);
+    const altAudits = (await server.audit.read()).filter((entry) => entry.action === 'profile.move').slice(2);
+    assert.ok(altAudits.length >= 1);
+    let expectedFrom = 'managed';
+    for (const entry of altAudits) {
+      assert.equal(entry.detail?.from, expectedFrom);
+      assert.notEqual(entry.detail?.to, expectedFrom);
+      expectedFrom = String(entry.detail?.to);
+    }
+    assert.equal(expectedFrom, (await server.profiles.get('portable')).provider ?? 'managed');
+    assert.equal((await call('/profiles/portable/provider', { provider: 'pool' })).status, 200);
+
+    // In-flight dashboard sign-in populates Dashboard.#openingSignIns and blocks both HTTP and admin CLI moves.
+    const out: string[] = [];
+    const err: string[] = [];
+    const output = { out: (line: string) => out.push(line), err: (line: string) => err.push(line) };
+    const env = adminEnvironment(server.config.stateDirectory);
+    let signalSignInEntered!: () => void;
+    const entered = new Promise<void>((resolve) => { signalSignInEntered = resolve; });
+    let finishOpen!: () => void;
+    const openingGate = new Promise<void>((resolve) => { finishOpen = resolve; });
+    const originalOpener = server.sessions.externalOpener;
+    server.sessions.externalOpener = async (session) => {
+      if (session.purpose === 'sign_in') {
+        signalSignInEntered();
+        await openingGate;
+      }
+      return {
+        browser: { cdp: undefined, pid: undefined, exit: async () => true, stop: async () => undefined },
+        target: undefined,
+      };
+    };
+    const openingSignIn = call('/profiles/portable/sign-in', {});
+    await entered;
+    const blockedOpeningHttp = await call('/profiles/portable/provider', { provider: 'managed' });
+    assert.equal(blockedOpeningHttp.status, 409);
+    assert.equal(await main(['admin', 'profiles', 'move', 'portable', 'managed'], env, output), 1);
+    assert.match(err.at(-1)!, /sign-in session/);
+    assert.equal((await server.profiles.get('portable')).provider, 'pool');
+    finishOpen();
+    const openedSignIn = await openingSignIn;
+    assert.equal(openedSignIn.status, 201);
+    server.sessions.externalOpener = originalOpener;
+
+    // Ready sign-in session also blocks moving via both HTTP and admin CLI until closed.
+    const blocked = await call('/profiles/portable/provider', { provider: 'managed' });
+    assert.equal(blocked.status, 409);
+    assert.equal(await main(['admin', 'profiles', 'move', 'portable', 'managed'], env, output), 1);
+    assert.equal((await server.profiles.get('portable')).provider, 'pool');
+    await server.sessions.close(server.sessions.get(openedSignIn.body.session)!, 'closed');
+
+    // When the current provider becomes unavailable, moving to unavailable fails, while rescuing to managed succeeds.
+    readyReachable = false;
+    await server.providers.poll();
+    await server.profiles.create('stranded', 'operator', 'retired-pool');
+    const unavailable = await call('/profiles/stranded/provider', { provider: 'pool' });
+    assert.equal(unavailable.status, 500);
+    assert.equal(unavailable.body.errorClass, 'provider_unreachable');
+    assert.equal(await main(['admin', 'profiles', 'move', 'stranded', 'pool'], env, output), 1);
+    assert.equal(await main(['admin', 'profiles', 'move', 'missing', 'managed'], env, output), 1);
+    const rescued = await call('/profiles/stranded/provider', { provider: 'managed' });
+    assert.equal(rescued.status, 200);
+    assert.deepEqual(rescued.body, { name: 'stranded', provider: 'managed' });
+    assert.equal((await server.profiles.get('stranded')).provider, undefined);
+
+    // Admin CLI moves a profile through the same validation and audit path.
+    readyReachable = true;
+    await server.providers.poll();
+    assert.equal(await main(['admin', 'profiles', 'move', 'Bad_Name', 'pool'], env, output), 2);
+    assert.equal(await main(['admin', 'profiles', 'move', 'stranded', 'unknown'], env, output), 2);
+    assert.equal(await main(['admin', 'profiles', 'move', 'stranded', 'pool'], env, output), 0);
+    assert.equal(out.at(-1), 'moved stranded to pool');
+    assert.equal((await server.profiles.get('stranded')).provider, 'pool');
+    assert.equal(await main(['admin', 'profiles', 'move', 'stranded', 'managed'], env, output), 0);
+    assert.equal(out.at(-1), 'moved stranded to managed');
+    assert.equal((await server.profiles.get('stranded')).provider, undefined);
+
+    const movedBack = await call('/profiles/portable/provider', { provider: 'managed' });
+    assert.equal(movedBack.status, 200);
+    assert.deepEqual(movedBack.body, { name: 'portable', provider: 'managed' });
+    assert.equal((await server.profiles.get('portable')).provider, undefined);
+  } finally {
+    await server?.stop();
+    readyProvider.closeAllConnections();
+    incompatibleProvider.closeAllConnections();
+    attachProvider.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((resolve) => readyProvider.close(() => resolve())),
+      new Promise<void>((resolve) => incompatibleProvider.close(() => resolve())),
+      new Promise<void>((resolve) => attachProvider.close(() => resolve())),
+    ]);
     await run.remove();
   }
 });

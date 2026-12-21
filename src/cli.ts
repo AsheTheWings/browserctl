@@ -21,6 +21,7 @@ const USAGE = `usage:
   browserctl admin tokens stateless <name> allow|deny
   browserctl admin tokens cdp <name> allow|deny
   browserctl admin tokens skip-recording <name> allow|deny
+  browserctl admin profiles move <name> <provider>
   browserctl admin sessions list
   browserctl admin sessions close <id> [--force]
   browserctl admin sessions check
@@ -116,6 +117,16 @@ function parseAdmin(argv: string[]): AdminCommand | undefined {
   }
   if (group === 'tokens' && action === 'skip-recording' && name && extra.length === 1 && (extra[0] === 'allow' || extra[0] === 'deny')) {
     return { key: 'tokens.skip_recording', args: { name, allowed: extra[0] === 'allow' }, print: (_result, output) => output.out(`${name}: skip recording ${extra[0] === 'allow' ? 'allowed' : 'denied'}`) };
+  }
+  if (group === 'profiles' && action === 'move' && name && extra.length === 1 && extra[0]) {
+    return {
+      key: 'profiles.move',
+      args: { name, provider: extra[0] },
+      print: (result, output) => {
+        const moved = result as { name: string; provider: string };
+        output.out(`moved ${moved.name} to ${moved.provider}`);
+      },
+    };
   }
   if (group === 'sessions' && action === 'list' && name === undefined) {
     return {
