@@ -101,6 +101,34 @@ describe('profile store', () => {
     assert.deepEqual(await store.list(), []);
   });
 
+  it('reassigns a profile provider while preserving revisions, notes, and services', async () => {
+    await store.create('portable', 'operator');
+    await store.setNote('portable', 'operator', 'Shared account', 'dashboard:development');
+    await store.addService('portable', 'mail', 'check-mail');
+    try {
+      await assert.rejects(store.setProvider('portable', ''), { errorClass: 'invalid_request' });
+      await assert.rejects(store.setProvider('portable', 'Bad_Provider'), { errorClass: 'invalid_request' });
+      await assert.rejects(store.setProvider('missing', 'pool'), { errorClass: 'not_found' });
+
+      const moved = await store.setProvider('portable', 'pool');
+      assert.deepEqual([moved.previous, moved.changed, moved.profile.provider], ['managed', true, 'pool']);
+      const reloaded = await new ProfileStore(join(run.path, 'state')).get('portable');
+      assert.equal(reloaded.provider, 'pool');
+      assert.equal(reloaded.current, '1');
+      assert.equal(reloaded.notes?.operator?.text, 'Shared account');
+      assert.deepEqual(reloaded.services, [{ name: 'mail', task: 'check-mail' }]);
+
+      const unchanged = await store.setProvider('portable', 'pool');
+      assert.deepEqual([unchanged.previous, unchanged.changed, unchanged.profile.provider], ['pool', false, 'pool']);
+
+      const returned = await store.setProvider('portable', 'managed');
+      assert.deepEqual([returned.previous, returned.changed, returned.profile.provider], ['pool', true, undefined]);
+      assert.equal((await new ProfileStore(join(run.path, 'state')).get('portable')).provider, undefined);
+    } finally {
+      await store.delete('portable');
+    }
+  });
+
   it('removes staging and unlisted revision directories an interrupted change left', async () => {
     await store.create('other', 'operator');
     const staging = join(run.path, 'state', 'profiles', 'other', 'revisions', '.staging-1234');

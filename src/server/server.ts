@@ -12,7 +12,8 @@ import { hashToken, TokenStore } from '../auth/tokens.ts';
 import { Relay } from '../browser/relay.ts';
 import { readProtectedFile, verifyExtraCaCertFile, verifyProtectedFiles, type ServerConfig } from '../config/config.ts';
 import { BrowserctlError } from '../errors.ts';
-import { ProfileStore } from '../profiles/store.ts';
+import { moveProfileProvider } from '../profiles/move.ts';
+import { PROFILE_NAME, ProfileStore } from '../profiles/store.ts';
 import { ConfigError } from '../config/schema.ts';
 import { buildInfo } from '../build-info.ts';
 import { DashboardAuth } from '../dashboard/auth.ts';
@@ -325,6 +326,21 @@ export class BrowserctlServer {
       await this.tokens.revoke(client);
       await this.audit.record(ADMIN_CLIENT, 'token.revoke', client);
       return { name: client };
+    });
+    this.admin.handle('profiles.move', async (args) => {
+      if (typeof args.name !== 'string' || !PROFILE_NAME.test(args.name)) {
+        throw new BrowserctlError('invalid_request', 'a profile name is lower-case letters, digits, and hyphens');
+      }
+      if (typeof args.provider !== 'string') {
+        throw new BrowserctlError('invalid_request', 'provider must be a string');
+      }
+      return moveProfileProvider({
+        profiles: this.profiles,
+        providers: this.providers,
+        sessions: this.sessions,
+        audit: this.audit,
+        hasOpeningSignIn: (profile) => this.dashboard.hasOpeningSignIn(profile),
+      }, args.name, args.provider, ADMIN_CLIENT);
     });
     this.admin.handle('sessions.list', async () => {
       const now = Date.now();
