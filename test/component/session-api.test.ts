@@ -610,4 +610,26 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
       await httpsRouter.close();
     }
   });
+
+  it('propagates incoming W3C traceparent headers to session API spans', async () => {
+    const incomingTraceId = '4bf92f3577b34da6a3ce929d0e0e4736';
+    const response = await fetch(`${base}/v1/sessions`, {
+      headers: {
+        authorization: `Bearer ${tokenA}`,
+        traceparent: `00-${incomingTraceId}-00f067aa0ba902b7-01`,
+      },
+    });
+    assert.equal(response.status, 200);
+    const recorded = await telemetry.collect();
+    assert.ok(
+      recorded.spans.some(
+        (span) =>
+          span.name === 'browserctl.api.request'
+          && span.attributes['browserctl.api.operation'] === 'sessions.list'
+          && span.traceId === incomingTraceId,
+      ),
+      'expected browserctl.api.request span to inherit incoming W3C traceparent traceId',
+    );
+    assertCataloged(recorded);
+  });
 });

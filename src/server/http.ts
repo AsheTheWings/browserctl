@@ -2,6 +2,7 @@
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
+import { context, propagation } from '@opentelemetry/api';
 import { BrowserctlError, errorClassOf, publicMessage } from '../errors.ts';
 
 export type RequestHandler = (request: IncomingMessage, response: ServerResponse, url: URL) => Promise<void> | void;
@@ -84,9 +85,12 @@ export class HttpRouter {
       const url = new URL(request.url ?? '/', 'http://browserctl.invalid');
       const route = this.#match(this.#routes, url.pathname);
       if (!route) return notFound(response);
-      Promise.resolve()
-        .then(() => route.handler(request, response, url))
-        .catch((error: unknown) => sendError(response, error));
+      const parent = propagation.extract(context.active(), request.headers);
+      context.with(parent, () => {
+        Promise.resolve()
+          .then(() => route.handler(request, response, url))
+          .catch((error: unknown) => sendError(response, error));
+      });
     });
     server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
       socket.on('error', () => socket.destroy());
