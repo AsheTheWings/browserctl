@@ -4,6 +4,7 @@
 import { randomBytes } from 'node:crypto';
 import { mkdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import type { AuditLog } from '../audit.ts';
 import { launchChrome, type ChromeProcess } from '../browser/chrome.ts';
 import type { CdpConnection } from '../browser/cdp.ts';
@@ -306,7 +307,9 @@ export class SessionManager {
         ...(provider && { provider }),
         ...(source.kind === 'provider' && source.browserSource?.type === 'profile' && { profile: source.browserSource.name }),
       });
-      for (const listener of this.#openListeners) listener(session);
+      context.with(ROOT_CONTEXT, () => {
+        for (const listener of this.#openListeners) listener(session);
+      });
       return session;
     });
   }
@@ -359,9 +362,13 @@ export class SessionManager {
     }
     const browser = session.browser;
     if (!browser.cdp) throw new BrowserctlError('internal', 'the managed browser has no CDP connection');
-    void browser.exited?.then(() => {
-      if (session.state === 'ready' || session.state === 'starting') void this.close(session, 'browser_exited');
-    });
+    void context.with(ROOT_CONTEXT, () =>
+      browser.exited?.then(() => {
+        context.with(ROOT_CONTEXT, () => {
+          if (session.state === 'ready' || session.state === 'starting') void this.close(session, 'browser_exited');
+        });
+      }),
+    );
     if (session.purpose !== 'provider_lease') session.registration = this.#options.relay.register(new ManagedTarget(browser.cdp), () => this.touch(session));
   }
 

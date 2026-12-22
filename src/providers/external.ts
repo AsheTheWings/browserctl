@@ -1,6 +1,7 @@
 // Sessions on external providers' browsers: a lease held for the session's life, and the relay's forwarding to the
 // provider browser's debugging WebSocket, so session processes never connect to the provider's CDP host.
 
+import { context, ROOT_CONTEXT } from '@opentelemetry/api';
 import { WebSocket, type RawData } from 'ws';
 import type { ProviderConfig } from '../config/schema.ts';
 import { BrowserctlError, errorClassOf } from '../errors.ts';
@@ -274,7 +275,9 @@ export class Providers {
           if (status !== undefined) span.setAttribute('http.response.status_code', status);
           span.setAttribute('browserctl.attach.reason', reason);
         }));
-      void target.lost.then(() => this.#options.onLeaseLost(session));
+      void context.with(ROOT_CONTEXT, () =>
+        target.lost.then(() => context.with(ROOT_CONTEXT, () => this.#options.onLeaseLost(session))),
+      );
       return { target, browser: { cdp: undefined, pid: undefined, exit: async () => false, stop: () => target.stop() } };
     }
     const client = this.#clients.get(name);
@@ -321,22 +324,24 @@ export class Providers {
       await target.version(signal);
       let confirmed = Date.now();
       const expiryMs = this.#options.leaseExpiryMs ?? LEASE_EXPIRY_MS;
-      heartbeat = setInterval(() => {
-        client.heartbeat(lease.lease).then(
-          () => {
-            confirmed = Date.now();
-          },
-          (error) => {
-            failed(name, 'heartbeat', error);
-            // A 404, or failures until the provider's expiry has passed, mean the slot may now be someone else's.
-            if (released || (errorClassOf(error) !== 'lease_lost' && Date.now() - confirmed < expiryMs)) return;
-            released = true;
-            clearInterval(heartbeat);
-            own.delete(lease.slot);
-            this.#options.onLeaseLost(session);
-          },
-        );
-      }, this.#options.heartbeatMs ?? HEARTBEAT_MS);
+      heartbeat = context.with(ROOT_CONTEXT, () => setInterval(() => {
+        context.with(ROOT_CONTEXT, () => {
+          client.heartbeat(lease.lease).then(
+            () => {
+              confirmed = Date.now();
+            },
+            (error) => {
+              failed(name, 'heartbeat', error);
+              // A 404, or failures until the provider's expiry has passed, mean the slot may now be someone else's.
+              if (released || (errorClassOf(error) !== 'lease_lost' && Date.now() - confirmed < expiryMs)) return;
+              released = true;
+              clearInterval(heartbeat);
+              own.delete(lease.slot);
+              this.#options.onLeaseLost(session);
+            },
+          );
+        });
+      }, this.#options.heartbeatMs ?? HEARTBEAT_MS));
       heartbeat.unref();
       const browser: SessionBrowser = { cdp: undefined, pid: undefined, exit: async () => true, stop: release };
       return { browser, target };
@@ -415,21 +420,23 @@ export class Providers {
       }
       let confirmed = Date.now();
       const expiryMs = this.#options.leaseExpiryMs ?? LEASE_EXPIRY_MS;
-      heartbeat = setInterval(() => {
+      heartbeat = context.with(ROOT_CONTEXT, () => setInterval(() => {
         if (released || saving) return;
-        client.heartbeat(lease.lease).then(
-          () => { confirmed = Date.now(); },
-          (error) => {
-            if (released || saving) return;
-            failed(name, 'heartbeat', error);
-            if (errorClassOf(error) !== 'lease_lost' && Date.now() - confirmed < expiryMs) return;
-            released = true;
-            clearInterval(heartbeat);
-            own.delete(lease.slot);
-            this.#options.onLeaseLost(session);
-          },
-        );
-      }, this.#options.heartbeatMs ?? HEARTBEAT_MS);
+        context.with(ROOT_CONTEXT, () => {
+          client.heartbeat(lease.lease).then(
+            () => { confirmed = Date.now(); },
+            (error) => {
+              if (released || saving) return;
+              failed(name, 'heartbeat', error);
+              if (errorClassOf(error) !== 'lease_lost' && Date.now() - confirmed < expiryMs) return;
+              released = true;
+              clearInterval(heartbeat);
+              own.delete(lease.slot);
+              this.#options.onLeaseLost(session);
+            },
+          );
+        });
+      }, this.#options.heartbeatMs ?? HEARTBEAT_MS));
       heartbeat.unref();
 
       const base: SessionBrowser = {

@@ -12,7 +12,7 @@ import { resetInstruments } from '../../src/telemetry/signals.ts';
 import type { Telemetry } from '../../src/telemetry/sdk.ts';
 
 export interface Recorded {
-  spans: Array<{ name: string; traceId: string; attributes: Record<string, unknown> }>;
+  spans: Array<{ name: string; traceId: string; parentSpanId: string | undefined; attributes: Record<string, unknown> }>;
   metrics: Array<{ name: string; unit: string; attributes: Record<string, unknown> }>;
   logs: Array<{ body: unknown; traceId: string | undefined; attributes: Record<string, unknown> }>;
 }
@@ -45,6 +45,7 @@ export function memoryTelemetry(): MemoryTelemetry {
         spans: spanExporter.getFinishedSpans().map((span) => ({
           name: span.name,
           traceId: span.spanContext().traceId,
+          parentSpanId: span.parentSpanContext?.spanId,
           attributes: { ...span.attributes },
         })),
         metrics: [],
