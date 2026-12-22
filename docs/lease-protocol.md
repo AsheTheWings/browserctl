@@ -132,9 +132,14 @@ that instance's managed browser capacity.
 - Session processes never reach the provider's address: the relay forwards
   each WebSocket client of the session's capability URL to the browser's
   debugging WebSocket.
-- A 503 on `POST /leases` fails `session_open` with a capacity error. A 401,
-  no answer within 30 seconds, or any other failure is a provider error:
-  `provider_unauthorized`, `provider_unreachable`, or `provider_error`.
+- A 503 on `POST /leases` fails `session_open` with a capacity error. A 504 or
+  a request that exceeds its deadline fails with `timeout` (on managed-runtime
+  providers, `POST /leases` allows 90 seconds for on-demand machine wake and
+  `POST /leases/<id>/ensure` allows 45 seconds; revision uploads and sign-in
+  saves allow 90 seconds; other lease API requests allow 30 seconds; browser
+  `/json/version` checks allow 20 seconds). A 401, a connection failure, or any
+  other refusal is `provider_unauthorized`, `provider_unreachable`, or
+  `provider_error`.
 - A 404 on a heartbeat means the provider lost the lease: the session ends
   with reason `lease_lost`, and browserctl sends no `DELETE` for it.
 - browserctl polls each provider's `GET /status` every 30 seconds, to show

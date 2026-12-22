@@ -281,7 +281,8 @@ export class SessionManager {
         await killUserProcesses(users.browserUid);
         await killUserProcesses(users.sessionUid);
         session.workspace = await this.workspaceCreator(this.#options.workDirectory, id, users);
-        await this.#startBrowser(session, attachment && (signal ? AbortSignal.any([attachment.signal, signal]) : attachment.signal));
+        const startSignal = attachment ? (signal ? AbortSignal.any([attachment.signal, signal]) : attachment.signal) : signal;
+        await this.#startBrowser(session, startSignal);
       } catch (error) {
         this.#pendingCloses.delete(session);
         await this.#finish(session, 'failed');

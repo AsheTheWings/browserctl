@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { WebSocket, WebSocketServer } from 'ws';
+import { AuditLog } from '../../src/audit.ts';
+import { Relay } from '../../src/browser/relay.ts';
 import type { LeaseProviderConfig } from '../../src/config/schema.ts';
-import { Providers } from '../../src/providers/external.ts';
+import { ProfileStore } from '../../src/profiles/store.ts';
+import { ExternalTarget, Providers } from '../../src/providers/external.ts';
 import { LeaseClient } from '../../src/providers/lease-client.ts';
-import type { Session } from '../../src/sessions/manager.ts';
+import { SessionManager, type Session } from '../../src/sessions/manager.ts';
+import { workspacePaths } from '../../src/sessions/workspace.ts';
 import { fakeProvider, type FakeProvider } from '../support/fake-provider.ts';
 import { eventually } from '../support/processes.ts';
 import { runDirectory } from '../support/server.ts';
@@ -242,5 +248,152 @@ describe('external provider lease client', () => {
       delete provider.inventory;
       await providers.poll();
     }
+  });
+
+  it('classifies provider HTTP 504 and request deadline expiry as timeout and honors caller abort', async () => {
+    let mode: '504' | 'hang' | 'stall-body' = '504';
+    const openResponses: Array<() => void> = [];
+    const sha = 'a'.repeat(64);
+    const slow = createServer((request, response) => {
+      if (mode === '504') {
+        response.writeHead(504, { 'content-type': 'application/json' }).end(JSON.stringify({ error: 'machine wake timed out' }));
+        return;
+      }
+      if (mode === 'stall-body') {
+        const headers: Record<string, string> = request.url?.endsWith('/save')
+          ? { 'content-type': 'application/gzip', 'x-revision-sha256': sha }
+          : { 'content-type': 'application/json' };
+        response.writeHead(200, headers);
+        response.flushHeaders();
+        openResponses.push(() => {
+          if (!response.destroyed) response.destroy();
+        });
+        return;
+      }
+      openResponses.push(() => {
+        if (!response.destroyed) response.destroy();
+      });
+    });
+    await new Promise<void>((resolve) => slow.listen(0, '127.0.0.1', resolve));
+    const slowUrl = `http://127.0.0.1:${(slow.address() as AddressInfo).port}`;
+    try {
+      const client = new LeaseClient(
+        { name: 'slow', leaseUrl: slowUrl, tokenFile: config.tokenFile, managedRuntime: true },
+        fetch,
+        { requestTimeoutMs: 120, managedLeaseTimeoutMs: 150 },
+      );
+
+      await assert.rejects(
+        () => client.leaseManaged('owner-504', 'agent', { type: 'ephemeral' }),
+        { errorClass: 'timeout', message: 'provider slow timed out during lease' },
+      );
+      await assert.rejects(
+        () => client.hasRevision(sha),
+        { errorClass: 'timeout', message: 'provider slow timed out during revision_check' },
+      );
+      await assert.rejects(
+        () => client.putRevision(sha, Buffer.from('archive')),
+        { errorClass: 'timeout', message: 'provider slow timed out during revision_upload' },
+      );
+
+      mode = 'hang';
+      await assert.rejects(
+        () => client.leaseManaged('owner-hang', 'agent', { type: 'ephemeral' }),
+        { errorClass: 'timeout', message: 'provider slow timed out during lease' },
+      );
+
+      mode = 'stall-body';
+      await assert.rejects(
+        () => client.leaseManaged('owner-stall-body', 'agent', { type: 'ephemeral' }),
+        { errorClass: 'timeout', message: 'provider slow timed out during lease' },
+      );
+      await assert.rejects(
+        () => client.saveSignIn('lease-1', 120),
+        { errorClass: 'timeout', message: 'provider slow timed out during save' },
+      );
+
+      mode = 'hang';
+      const abort = new AbortController();
+      const pending = client.leaseManaged('owner-abort', 'agent', { type: 'ephemeral' }, undefined, abort.signal);
+      abort.abort();
+      await assert.rejects(
+        () => pending,
+        { errorClass: 'browser_failed', message: 'the session request was canceled' },
+      );
+
+      const target = new ExternalTarget(
+        () => ({ base: new URL(`${slowUrl}/leases/l-1/cdp/`), headers: { authorization: `Bearer ${provider.token}` } }),
+        { versionTimeoutMs: 120 },
+      );
+      mode = '504';
+      await assert.rejects(() => target.version(), { errorClass: 'timeout', message: 'the provider browser timed out' });
+      mode = 'stall-body';
+      await assert.rejects(() => target.version(), { errorClass: 'timeout', message: 'the provider browser timed out' });
+      mode = 'hang';
+      const versionAbort = new AbortController();
+      const pendingVersion = target.version(versionAbort.signal);
+      versionAbort.abort();
+      await assert.rejects(() => pendingVersion, { errorClass: 'browser_failed', message: 'the session request was canceled' });
+
+      const recorded = await telemetry.collect();
+      for (const operation of ['lease', 'revision_check', 'revision_upload', 'save']) {
+        assert.ok(
+          recorded.spans.some(
+            (span) =>
+              span.name === 'browserctl.lease.request'
+              && span.attributes['browserctl.provider'] === 'slow'
+              && span.attributes['browserctl.lease.operation'] === operation
+              && span.attributes['error.type'] === 'timeout',
+          ),
+          `expected timeout error.type on browserctl.lease.request span for ${operation}`,
+        );
+      }
+      assertCataloged(recorded);
+    } finally {
+      for (const close of openResponses) close();
+      await new Promise<void>((resolve) => {
+        slow.close(() => resolve());
+        slow.closeAllConnections();
+      });
+    }
+  });
+
+  it('forwards caller AbortSignal from SessionManager.open to non-existing external providers', async () => {
+    const relay = new Relay('http://127.0.0.1:8792');
+    const manager = new SessionManager({
+      workDirectory: run.path,
+      path: process.env.PATH ?? '/usr/bin:/bin',
+      sessionLimit: 2,
+      idleSeconds: 60,
+      lifetimeSeconds: 300,
+      internalBase: () => 'http://127.0.0.1:8792',
+      relay,
+      profiles: new ProfileStore(run.path),
+      audit: new AuditLog(run.path),
+    });
+    manager.workspaceCreator = async (workDirectory, sessionId) => {
+      const paths = workspacePaths(workDirectory, sessionId);
+      await mkdir(paths.root, { recursive: true });
+      return paths;
+    };
+    let receivedSignal: AbortSignal | undefined;
+    manager.externalOpener = async (_session, signal) => {
+      receivedSignal = signal;
+      await new Promise<void>((_resolve, reject) => {
+        if (signal?.aborted) {
+          reject(new Error('already aborted'));
+          return;
+        }
+        signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+      throw new Error('unreachable');
+    };
+    const abort = new AbortController();
+    const pending = manager.open('agent-a', { kind: 'ephemeral', runtime: 'pool' }, 'agent', abort.signal);
+    await eventually(() => receivedSignal !== undefined);
+    assert.equal(receivedSignal, abort.signal);
+    abort.abort();
+    await assert.rejects(() => pending, /aborted/);
+    assert.equal(manager.list().length, 0);
   });
 });

@@ -29,6 +29,7 @@ function failed(provider: string, operation: LeaseOperation, error: unknown): vo
 /** A provider browser's debugging endpoint, reached at the provider's CDP host. */
 export class ExternalTarget implements RelayTarget {
   readonly #endpoint: BrowserEndpoint;
+  readonly #versionTimeoutMs: number;
 
   static legacy(cdpHost: string, port: number): ExternalTarget {
     // Chrome answers DevTools HTTP only for an IP address or localhost in Host, so the host is an address.
@@ -36,27 +37,47 @@ export class ExternalTarget implements RelayTarget {
     return new ExternalTarget({ host });
   }
 
-  constructor(endpoint: BrowserEndpoint) {
+  constructor(endpoint: BrowserEndpoint, options: { versionTimeoutMs?: number } = {}) {
     this.#endpoint = endpoint;
+    this.#versionTimeoutMs = options.versionTimeoutMs ?? VERSION_TIMEOUT_MS;
   }
 
-  async #versionInfo(): Promise<Record<string, unknown>> {
+  async #versionInfo(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const timer = AbortSignal.timeout(this.#versionTimeoutMs);
     let response: Response;
     try {
       const endpoint = this.#endpoint;
       const { base, headers } = typeof endpoint === 'function' ? endpoint() : { base: `http://${endpoint.host}/`, headers: undefined };
-      response = await fetch(new URL('json/version', base), { headers, redirect: 'error', signal: AbortSignal.timeout(VERSION_TIMEOUT_MS) });
+      response = await fetch(new URL('json/version', base), {
+        headers,
+        redirect: 'error',
+        signal: signal ? AbortSignal.any([signal, timer]) : timer,
+      });
     } catch (error) {
+      if (signal?.aborted) throw new BrowserctlError('browser_failed', 'the session request was canceled', { cause: error });
+      if (timer.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+        throw new BrowserctlError('timeout', 'the provider browser timed out', { cause: error });
+      }
       throw new BrowserctlError('provider_unreachable', 'the provider browser does not answer', { cause: error });
     }
+    if (response.status === 504) throw new BrowserctlError('timeout', 'the provider browser timed out');
     if (!response.ok) throw new BrowserctlError('provider_error', `the provider browser answered ${response.status}`);
-    const version: unknown = await response.json().catch(() => undefined);
+    let version: unknown;
+    try {
+      version = await response.json();
+    } catch (error) {
+      if (signal?.aborted) throw new BrowserctlError('browser_failed', 'the session request was canceled', { cause: error });
+      if (timer.aborted || (error instanceof Error && error.name === 'TimeoutError')) {
+        throw new BrowserctlError('timeout', 'the provider browser timed out', { cause: error });
+      }
+      version = undefined;
+    }
     if (typeof version !== 'object' || version === null || Array.isArray(version)) throw new BrowserctlError('provider_error', 'the provider browser sent invalid version information');
     return version as Record<string, unknown>;
   }
 
-  async version(): Promise<Record<string, unknown>> {
-    const { webSocketDebuggerUrl: _url, ...rest } = await this.#versionInfo();
+  async version(signal?: AbortSignal): Promise<Record<string, unknown>> {
+    const { webSocketDebuggerUrl: _url, ...rest } = await this.#versionInfo(signal);
     if (typeof this.#endpoint !== 'function') return rest;
     return Object.fromEntries(['Browser', 'Protocol-Version', 'User-Agent', 'V8-Version', 'WebKit-Version']
       .filter((key) => typeof rest[key] === 'string').map((key) => [key, rest[key]]));
@@ -239,7 +260,7 @@ export class Providers {
       if (!client.provider.managedRuntime) {
         throw new BrowserctlError('invalid_request', `provider ${name} is not configured as a managed runtime`);
       }
-      return this.#openManagedRuntime(client, session, name, session.source);
+      return this.#openManagedRuntime(client, session, name, session.source, signal);
     }
     const name = session.source.provider;
     const source = session.source.browserSource;
@@ -272,7 +293,7 @@ export class Providers {
       if (!inventory.sources.includes(source.type)) throw new BrowserctlError('invalid_request', `provider ${name} does not offer ${source.type} sessions`);
       if (source.type === 'profile' && !inventory.profiles.includes(source.name)) throw new BrowserctlError('not_found', `provider ${name} does not offer that profile`);
     }
-    const lease = await client.lease(`browserctl ${session.client} ${session.id}`, session.source.slot, source).catch((error: unknown) => {
+    const lease = await client.lease(`browserctl ${session.client} ${session.id}`, session.source.slot, source, signal).catch((error: unknown) => {
       failed(name, 'lease', error);
       throw error;
     });
@@ -290,14 +311,14 @@ export class Providers {
     try {
       let target: ExternalTarget;
       if (source) {
-        await client.ensurePrivate(lease.lease);
+        await client.ensurePrivate(lease.lease, signal);
         target = new ExternalTarget(() => client.privateBrowser(lease.lease));
       } else {
-        const ensured = await client.ensure(lease.lease);
+        const ensured = await client.ensure(lease.lease, signal);
         if (ensured.slot !== lease.slot) throw new BrowserctlError('provider_error', 'the provider did not start the leased slot');
         target = ExternalTarget.legacy(cdpHost!, ensured.port);
       }
-      await target.version();
+      await target.version(signal);
       let confirmed = Date.now();
       const expiryMs = this.#options.leaseExpiryMs ?? LEASE_EXPIRY_MS;
       heartbeat = setInterval(() => {
@@ -331,6 +352,7 @@ export class Providers {
     session: Session,
     name: string,
     source: { kind: 'profile'; profile: string; runtime?: string; slot?: number } | { kind: 'ephemeral'; runtime?: string; slot?: number },
+    signal?: AbortSignal,
   ): Promise<{ browser: SessionBrowser; target: RelayTarget | undefined }> {
     const state = this.#state.get(name)!;
     if (!state.reachable) throw new BrowserctlError('provider_unreachable', `provider ${name} is unavailable`);
@@ -352,8 +374,15 @@ export class Providers {
       session.revision = profile.current;
       const packed = await packRevision(profiles.revisionPath(source.profile, profile.current));
       if (packed) {
-        if (!(await client.hasRevision(packed.sha256))) {
-          await client.putRevision(packed.sha256, packed.archive);
+        const cached = await client.hasRevision(packed.sha256, signal).catch((error: unknown) => {
+          failed(name, 'revision_check', error);
+          throw error;
+        });
+        if (!cached) {
+          await client.putRevision(packed.sha256, packed.archive, signal).catch((error: unknown) => {
+            failed(name, 'revision_upload', error);
+            throw error;
+          });
         }
         archiveSource = { type: 'archive', sha256: packed.sha256 };
       } else {
@@ -361,7 +390,7 @@ export class Providers {
       }
     }
 
-    const lease = await client.leaseManaged(`browserctl ${session.client} ${session.id}`, mode, archiveSource, source.slot).catch((error: unknown) => {
+    const lease = await client.leaseManaged(`browserctl ${session.client} ${session.id}`, mode, archiveSource, source.slot, signal).catch((error: unknown) => {
       failed(name, 'lease', error);
       throw error;
     });
@@ -378,11 +407,11 @@ export class Providers {
       await client.release(lease.lease).catch((error) => failed(name, 'release', error));
     };
     try {
-      await client.ensureManaged(lease.lease, mode);
+      await client.ensureManaged(lease.lease, mode, signal);
       let target: ExternalTarget | undefined;
       if (mode !== 'sign_in') {
         target = new ExternalTarget(() => client.privateBrowser(lease.lease));
-        await target.version();
+        await target.version(signal);
       }
       let confirmed = Date.now();
       const expiryMs = this.#options.leaseExpiryMs ?? LEASE_EXPIRY_MS;
