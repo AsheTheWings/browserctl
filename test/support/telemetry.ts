@@ -1,20 +1,20 @@
 // In-memory OpenTelemetry providers for tests, and a check of emitted signals against the signal catalog.
 
 import assert from 'node:assert/strict';
-import { logs, metrics, trace } from '@opentelemetry/api';
+import { context, logs, metrics, propagation, trace } from '@opentelemetry/api';
+import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
+import { W3CTraceContextPropagator } from '@opentelemetry/core';
 import { InMemoryLogRecordExporter, LoggerProvider, SimpleLogRecordProcessor } from '@opentelemetry/sdk-logs';
 import { AggregationTemporality, InMemoryMetricExporter, MeterProvider, PeriodicExportingMetricReader } from '@opentelemetry/sdk-metrics';
 import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from '@opentelemetry/sdk-trace';
-import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
-import { context } from '@opentelemetry/api';
 import catalog from '../../src/telemetry/catalog.json' with { type: 'json' };
 import { resetInstruments } from '../../src/telemetry/signals.ts';
 import type { Telemetry } from '../../src/telemetry/sdk.ts';
 
 export interface Recorded {
-  spans: Array<{ name: string; attributes: Record<string, unknown> }>;
+  spans: Array<{ name: string; traceId: string; attributes: Record<string, unknown> }>;
   metrics: Array<{ name: string; unit: string; attributes: Record<string, unknown> }>;
-  logs: Array<{ body: unknown; attributes: Record<string, unknown> }>;
+  logs: Array<{ body: unknown; traceId: string | undefined; attributes: Record<string, unknown> }>;
 }
 
 export interface MemoryTelemetry {
@@ -33,6 +33,7 @@ export function memoryTelemetry(): MemoryTelemetry {
   const loggerProvider = new LoggerProvider({ processors: [new SimpleLogRecordProcessor({ exporter: logExporter })] });
   const contextManager = new AsyncLocalStorageContextManager().enable();
   context.setGlobalContextManager(contextManager);
+  propagation.setGlobalPropagator(new W3CTraceContextPropagator());
   trace.setGlobalTracerProvider(tracerProvider);
   metrics.setGlobalMeterProvider(meterProvider);
   logs.setGlobalLoggerProvider(loggerProvider);
@@ -41,9 +42,17 @@ export function memoryTelemetry(): MemoryTelemetry {
     async collect() {
       await reader.forceFlush();
       const recorded: Recorded = {
-        spans: spanExporter.getFinishedSpans().map((span) => ({ name: span.name, attributes: { ...span.attributes } })),
+        spans: spanExporter.getFinishedSpans().map((span) => ({
+          name: span.name,
+          traceId: span.spanContext().traceId,
+          attributes: { ...span.attributes },
+        })),
         metrics: [],
-        logs: logExporter.getFinishedLogRecords().map((record) => ({ body: record.body, attributes: { ...record.attributes } })),
+        logs: logExporter.getFinishedLogRecords().map((record) => ({
+          body: record.body,
+          traceId: record.spanContext?.traceId,
+          attributes: { ...record.attributes },
+        })),
       };
       for (const resourceMetrics of metricExporter.getMetrics()) {
         for (const scope of resourceMetrics.scopeMetrics) {
@@ -61,6 +70,7 @@ export function memoryTelemetry(): MemoryTelemetry {
       trace.disable();
       metrics.disable();
       logs.disable();
+      propagation.disable();
       context.disable();
       resetInstruments();
     },
