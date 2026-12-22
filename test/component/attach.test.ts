@@ -4,9 +4,11 @@ import { writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { it } from 'node:test';
+import { trace } from '@opentelemetry/api';
 import { WebSocket, WebSocketServer } from 'ws';
 import { Providers } from '../../src/providers/external.ts';
 import type { Session } from '../../src/sessions/manager.ts';
+import { eventually } from '../support/processes.ts';
 import { runDirectory } from '../support/server.ts';
 import { assertCataloged, memoryTelemetry } from '../support/telemetry.ts';
 
@@ -212,6 +214,64 @@ it('records bounded refusal reason and HTTP status on failed attach spans', { ti
       },
     ]);
   } finally {
+    endpoint.close();
+    await telemetry.restore();
+    await run.remove();
+  }
+});
+
+it('detaches attach-loss callbacks from the opening request trace context', { timeout: 10_000 }, async () => {
+  const run = await runDirectory();
+  const telemetry = memoryTelemetry();
+  const tokenFile = join(run.path, 'attach-token');
+  const token = 'C'.repeat(43);
+  const upstream = new WebSocketServer({ noServer: true });
+  let broker: WebSocket | undefined;
+  const endpoint = createServer((_request, response) => {
+    response.end(JSON.stringify({ protocol: 'browserctl.existing-browser.v1', sources: ['existing'] }));
+  });
+  const signal = AbortSignal.timeout(8_000);
+  try {
+    endpoint.listen(0, '127.0.0.1');
+    await once(endpoint, 'listening', { signal });
+    await writeFile(tokenFile, token, { mode: 0o600 });
+    endpoint.on('upgrade', (request, socket, head) => {
+      upstream.handleUpgrade(request, socket, head, (ws) => {
+        broker = ws;
+      });
+    });
+    const origin = `http://127.0.0.1:${(endpoint.address() as { port: number }).port}`;
+    let lostCalled = false;
+    let lostActiveSpan: unknown = 'not-called';
+    const providers = new Providers([{ name: 'workstation', attachUrl: origin, tokenFile }], {
+      onLeaseLost: () => {
+        lostCalled = true;
+        lostActiveSpan = trace.getActiveSpan();
+      },
+    });
+    const session = {
+      source: { kind: 'provider', provider: 'workstation', browserSource: { type: 'existing' } },
+      purpose: 'agent',
+      client: 'attached-agent',
+    } as Session;
+
+    await trace
+      .getTracer('browserctl')
+      .startActiveSpan('browserctl.session.open', { attributes: { 'browserctl.session.source': 'provider' } }, async (span) => {
+        try {
+          await providers.opener(session);
+        } finally {
+          span.end();
+        }
+      });
+
+    broker!.close();
+    await eventually(() => lostCalled);
+    assert.equal(lostActiveSpan, undefined, 'onLeaseLost must run under ROOT_CONTEXT');
+    assertCataloged(await telemetry.collect());
+  } finally {
+    broker?.terminate();
+    upstream.close();
     endpoint.close();
     await telemetry.restore();
     await run.remove();

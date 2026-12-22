@@ -4,6 +4,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { trace } from '@opentelemetry/api';
 import { WebSocket, WebSocketServer } from 'ws';
 import { AuditLog } from '../../src/audit.ts';
 import { Relay } from '../../src/browser/relay.ts';
@@ -395,5 +396,196 @@ describe('external provider lease client', () => {
     abort.abort();
     await assert.rejects(() => pending, /aborted/);
     assert.equal(manager.list().length, 0);
+  });
+
+  it('detaches background lease heartbeats from the opening request trace context', async () => {
+    const beforeCount = (await telemetry.collect()).spans.length;
+    const openTraceId = await trace
+      .getTracer('browserctl')
+      .startActiveSpan('browserctl.session.open', { attributes: { 'browserctl.session.source': 'provider' } }, async (parentSpan) => {
+        const traceId = parentSpan.spanContext().traceId;
+        try {
+          const { browser } = await providers.opener(session('s-detached-beat'));
+          try {
+            await eventually(async () =>
+              (await telemetry.collect()).spans
+                .slice(beforeCount)
+                .some(
+                  (span) =>
+                    span.name === 'browserctl.lease.request'
+                    && span.attributes['browserctl.provider'] === 'fake'
+                    && span.attributes['browserctl.lease.operation'] === 'heartbeat',
+                ),
+            );
+          } finally {
+            await browser.stop();
+          }
+          return traceId;
+        } finally {
+          parentSpan.end();
+        }
+      });
+
+    const newSpans = (await telemetry.collect()).spans.slice(beforeCount);
+    const leaseSpan = newSpans.find(
+      (span) =>
+        span.name === 'browserctl.lease.request'
+        && span.attributes['browserctl.provider'] === 'fake'
+        && span.attributes['browserctl.lease.operation'] === 'lease',
+    );
+    const heartbeatSpans = newSpans.filter(
+      (span) =>
+        span.name === 'browserctl.lease.request'
+        && span.attributes['browserctl.provider'] === 'fake'
+        && span.attributes['browserctl.lease.operation'] === 'heartbeat',
+    );
+    assert.ok(leaseSpan, 'expected a lease span');
+    assert.equal(leaseSpan.traceId, openTraceId, 'lease span inherits the opening request trace');
+    assert.ok(heartbeatSpans.length >= 1, 'expected at least one heartbeat span');
+    for (const beat of heartbeatSpans) {
+      assert.notEqual(beat.traceId, openTraceId, 'heartbeat span must not inherit the opening trace');
+      assert.equal(beat.parentSpanId, undefined, 'heartbeat span must start a root trace');
+    }
+
+    const runtime = { platform: `${process.platform}-${process.arch}`, chromeMajor: 158 };
+    const managedProviders = new Providers(
+      [{ name: 'fake-managed', leaseUrl: provider.url, tokenFile: config.tokenFile, managedRuntime: true }],
+      { heartbeatMs: 20, runtime, onLeaseLost: () => undefined },
+    );
+    provider.inventory = {
+      sources: ['ephemeral', 'profile'],
+      profiles: [],
+      managedRuntime: {
+        version: 1,
+        platform: runtime.platform,
+        chromeMajor: 158,
+        views: ['screencast', 'window'],
+        signIn: 'vnc',
+        recording: 'mp4',
+      },
+    };
+    try {
+      await managedProviders.poll();
+      const managedBeforeCount = (await telemetry.collect()).spans.length;
+      const managedSession = {
+        id: 's-detached-managed',
+        client: 'agent-a',
+        purpose: 'agent',
+        source: { kind: 'ephemeral', runtime: 'fake-managed' },
+      } as unknown as Session;
+      const managedTraceId = await trace
+        .getTracer('browserctl')
+        .startActiveSpan('browserctl.session.open', { attributes: { 'browserctl.session.source': 'ephemeral' } }, async (parentSpan) => {
+          const traceId = parentSpan.spanContext().traceId;
+          try {
+            const { browser } = await managedProviders.opener(managedSession);
+            try {
+              await eventually(async () =>
+                (await telemetry.collect()).spans
+                  .slice(managedBeforeCount)
+                  .some(
+                    (span) =>
+                      span.name === 'browserctl.lease.request'
+                      && span.attributes['browserctl.provider'] === 'fake-managed'
+                      && span.attributes['browserctl.lease.operation'] === 'heartbeat',
+                  ),
+              );
+            } finally {
+              await browser.stop();
+            }
+            return traceId;
+          } finally {
+            parentSpan.end();
+          }
+        });
+
+      const managedNewSpans = (await telemetry.collect()).spans.slice(managedBeforeCount);
+      const managedLease = managedNewSpans.find(
+        (span) =>
+          span.name === 'browserctl.lease.request'
+          && span.attributes['browserctl.provider'] === 'fake-managed'
+          && span.attributes['browserctl.lease.operation'] === 'lease',
+      );
+      const managedBeats = managedNewSpans.filter(
+        (span) =>
+          span.name === 'browserctl.lease.request'
+          && span.attributes['browserctl.provider'] === 'fake-managed'
+          && span.attributes['browserctl.lease.operation'] === 'heartbeat',
+      );
+      assert.ok(managedLease, 'expected a managed lease span');
+      assert.equal(managedLease.traceId, managedTraceId);
+      assert.ok(managedBeats.length >= 1, 'expected at least one managed heartbeat span');
+      for (const beat of managedBeats) {
+        assert.notEqual(beat.traceId, managedTraceId);
+        assert.equal(beat.parentSpanId, undefined);
+      }
+      assertCataloged(await telemetry.collect());
+    } finally {
+      delete provider.inventory;
+      await providers.poll();
+    }
+  });
+
+  it('detaches managed browser exit and open listeners from the opening request trace context', async () => {
+    const relay = new Relay('http://127.0.0.1:8792');
+    const manager = new SessionManager({
+      workDirectory: run.path,
+      path: process.env.PATH ?? '/usr/bin:/bin',
+      sessionLimit: 2,
+      idleSeconds: 60,
+      lifetimeSeconds: 300,
+      internalBase: () => 'http://127.0.0.1:8792',
+      relay,
+      profiles: new ProfileStore(run.path),
+      audit: new AuditLog(run.path),
+    });
+    manager.workspaceCreator = async (workDirectory, sessionId) => {
+      const paths = workspacePaths(workDirectory, sessionId);
+      await mkdir(paths.root, { recursive: true });
+      return paths;
+    };
+    let resolveExit!: () => void;
+    const exited = new Promise<void>((resolve) => {
+      resolveExit = resolve;
+    });
+    manager.agentDisplayOpener = async () => ({
+      cdp: {
+        send: async () => ({}),
+        on: () => undefined,
+        off: () => undefined,
+        close: async () => undefined,
+      } as unknown as NonNullable<Session['browser']>['cdp'],
+      pid: undefined,
+      exited,
+      exit: async () => true,
+      stop: async () => undefined,
+    });
+    let openListenerActiveSpan: unknown = 'not-called';
+    manager.onOpen(() => {
+      openListenerActiveSpan = trace.getActiveSpan();
+    });
+
+    const beforeCount = (await telemetry.collect()).spans.length;
+    const opened = await manager.open('agent-a', { kind: 'ephemeral' }, 'agent');
+    assert.equal(openListenerActiveSpan, undefined, 'onOpen listeners must run detached from browserctl.session.open');
+    resolveExit();
+    await opened.closed;
+
+    const recorded = await telemetry.collect();
+    const newSpans = recorded.spans.slice(beforeCount);
+    const openSpan = newSpans.find(
+      (span) => span.name === 'browserctl.session.open' && span.attributes['browserctl.session.id'] === opened.id,
+    );
+    const closeSpan = newSpans.find(
+      (span) =>
+        span.name === 'browserctl.session.close'
+        && span.attributes['browserctl.session.id'] === opened.id
+        && span.attributes['browserctl.session.close_reason'] === 'browser_exited',
+    );
+    assert.ok(openSpan, 'expected browserctl.session.open span');
+    assert.ok(closeSpan, 'expected browserctl.session.close span on browser exit');
+    assert.notEqual(closeSpan.traceId, openSpan.traceId, 'browser_exited close must not inherit the opening trace');
+    assert.equal(closeSpan.parentSpanId, undefined, 'browser_exited close must start a root trace');
+    assertCataloged(recorded);
   });
 });
