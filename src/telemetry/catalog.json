@@ -1,6 +1,6 @@
 {
   "schema_version": "opentelemetry.producer/signal-catalog/v1",
-  "catalog_version": 11,
+  "catalog_version": 12,
   "service_namespace": "browserctl",
   "service_names": ["browserctl-server", "browserctl-admin"],
   "catalog": {
@@ -42,7 +42,8 @@
       "browserctl.session.takeover_started",
       "browserctl.session.takeover_ended",
       "browserctl.mcp.connection_closed",
-      "browserctl.mcp.session_rejected"
+      "browserctl.mcp.session_rejected",
+      "browserctl.cdp.upstream_closed"
     ],
     "correlation_attributes": ["browserctl.session.id"]
   },
@@ -83,6 +84,7 @@
       "browserctl.lease.operation",
       "browserctl.task",
       "browserctl.task.run_status",
+      "browserctl.cdp.close_code",
       "error.type"
     ]
   },

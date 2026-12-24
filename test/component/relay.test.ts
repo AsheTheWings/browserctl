@@ -301,6 +301,54 @@ describe('CDP relay', () => {
       upstreamWss.close();
     }
   });
+
+  it('sends WebSocket pings to external upstream and logs browserctl.cdp.upstream_closed on unexpected upstream close', async () => {
+    const { memoryTelemetry } = await import('../support/telemetry.ts');
+    const telemetry = memoryTelemetry();
+    const upstreamWss = new WebSocketServer({ noServer: true });
+    let pingsReceived = 0;
+    let serverWs: WebSocket | undefined;
+    upstreamWss.on('connection', (ws) => {
+      serverWs = ws;
+      ws.on('ping', () => { pingsReceived += 1; });
+    });
+
+    const upstreamRouter = new HttpRouter();
+    upstreamRouter.upgrade('/devtools/browser', (req, socket, head) => {
+      upstreamWss.handleUpgrade(req, socket, head, (ws) => upstreamWss.emit('connection', ws, req));
+    });
+    const upstreamPort = await upstreamRouter.listen('127.0.0.1', 0);
+
+    const extRelay = new Relay();
+    const extRouter = new HttpRouter();
+    extRelay.mount(extRouter);
+    const extPort = await extRouter.listen('127.0.0.1', 0);
+
+    const target = new ExternalTarget(
+      () => ({ base: new URL(`http://127.0.0.1:${upstreamPort}/`), headers: { authorization: 'Bearer test' } }),
+      { provider: 'instabox', pingIntervalMs: 30 },
+    );
+    const reg = extRelay.register(target, () => undefined);
+    try {
+      const client = await connect(`ws://127.0.0.1:${extPort}/cdp/${reg.capability}/devtools/browser`);
+      await waitFor(() => pingsReceived >= 1);
+      assert.ok(pingsReceived >= 1, 'ExternalTarget must send WebSocket ping keepalives to upstream');
+
+      serverWs!.close(1011, 'upstream drop');
+      await client.closed;
+      const recorded = await telemetry.collect();
+      const closedLog = recorded.logs.find((l) => l.body === 'browserctl.cdp.upstream_closed');
+      assert.ok(closedLog, 'must emit browserctl.cdp.upstream_closed on unexpected upstream close');
+      assert.equal(closedLog.attributes['browserctl.provider'], 'instabox');
+      assert.equal(closedLog.attributes['browserctl.cdp.close_code'], 1011);
+    } finally {
+      reg.revoke();
+      await extRouter.close();
+      await upstreamRouter.close();
+      upstreamWss.close();
+      await telemetry.restore();
+    }
+  });
 });
 
 async function waitFor(condition: () => boolean, timeoutMs = 2000): Promise<void> {

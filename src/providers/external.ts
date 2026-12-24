@@ -20,6 +20,7 @@ type BrowserEndpoint = { host: string } | (() => ReturnType<LeaseClient['private
 export const HEARTBEAT_MS = 30_000;
 const STATUS_POLL_MS = 30_000;
 const VERSION_TIMEOUT_MS = 20_000;
+const WS_PING_INTERVAL_MS = 25_000;
 const MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
 const MAX_PENDING_BYTES = 16 * 1024 * 1024;
 
@@ -31,16 +32,20 @@ function failed(provider: string, operation: LeaseOperation, error: unknown): vo
 export class ExternalTarget implements RelayTarget {
   readonly #endpoint: BrowserEndpoint;
   readonly #versionTimeoutMs: number;
+  readonly #provider: string | undefined;
+  readonly #pingIntervalMs: number;
 
-  static legacy(cdpHost: string, port: number): ExternalTarget {
+  static legacy(cdpHost: string, port: number, options: { provider?: string; pingIntervalMs?: number } = {}): ExternalTarget {
     // Chrome answers DevTools HTTP only for an IP address or localhost in Host, so the host is an address.
     const host = cdpHost.includes(':') ? `[${cdpHost}]:${port}` : `${cdpHost}:${port}`;
-    return new ExternalTarget({ host });
+    return new ExternalTarget({ host }, options);
   }
 
-  constructor(endpoint: BrowserEndpoint, options: { versionTimeoutMs?: number } = {}) {
+  constructor(endpoint: BrowserEndpoint, options: { versionTimeoutMs?: number; provider?: string; pingIntervalMs?: number } = {}) {
     this.#endpoint = endpoint;
     this.#versionTimeoutMs = options.versionTimeoutMs ?? VERSION_TIMEOUT_MS;
+    this.#provider = options.provider;
+    this.#pingIntervalMs = options.pingIntervalMs ?? WS_PING_INTERVAL_MS;
   }
 
   async #versionInfo(signal?: AbortSignal): Promise<Record<string, unknown>> {
@@ -103,10 +108,16 @@ export class ExternalTarget implements RelayTarget {
     const pending: Array<{ raw: RawData; isBinary: boolean }> = [];
     let pendingBytes = 0;
     let upstream: WebSocket | undefined;
+    let pinger: NodeJS.Timeout | undefined;
     let closed = false;
+    let clientClosed = false;
     const finish = () => {
       if (closed) return;
       closed = true;
+      if (pinger) {
+        clearInterval(pinger);
+        pinger = undefined;
+      }
       pending.length = 0;
       upstream?.close();
       if (socket.readyState === WebSocket.OPEN) socket.close(1001, 'browser closed');
@@ -136,8 +147,14 @@ export class ExternalTarget implements RelayTarget {
         else pending.push({ raw, isBinary });
       }
     });
-    socket.on('close', finish);
-    socket.on('error', finish);
+    socket.on('close', () => {
+      clientClosed = true;
+      finish();
+    });
+    socket.on('error', () => {
+      clientClosed = true;
+      finish();
+    });
     const upstreamAddress = async () => {
       if (typeof this.#endpoint !== 'function') return { url: await this.#legacySocket(this.#endpoint.host), headers: undefined };
       const endpoint = this.#endpoint();
@@ -150,6 +167,14 @@ export class ExternalTarget implements RelayTarget {
         if (closed) return;
         upstream = new WebSocket(url, { headers, handshakeTimeout: VERSION_TIMEOUT_MS, maxPayload: MAX_MESSAGE_BYTES, perMessageDeflate: false, followRedirects: false });
         upstream.on('open', () => {
+          if (this.#pingIntervalMs > 0) {
+            pinger = setInterval(() => {
+              if (upstream?.readyState === WebSocket.OPEN) {
+                try { upstream.ping(); } catch { finish(); }
+              }
+            }, this.#pingIntervalMs);
+            pinger.unref();
+          }
           for (const { raw, isBinary } of pending.splice(0)) {
             if (isBlocked?.()) rejectBlocked(raw, isBinary);
             else upstream!.send(raw, { binary: isBinary });
@@ -158,8 +183,24 @@ export class ExternalTarget implements RelayTarget {
         upstream.on('message', (raw, isBinary) => {
           if (socket.readyState === WebSocket.OPEN) socket.send(raw, { binary: isBinary });
         });
-        upstream.on('close', finish);
-        upstream.on('error', finish);
+        upstream.on('close', (code) => {
+          if (!closed && !clientClosed) {
+            emitEvent('browserctl.cdp.upstream_closed', {
+              ...(this.#provider && { 'browserctl.provider': this.#provider }),
+              'browserctl.cdp.close_code': code,
+            });
+          }
+          finish();
+        });
+        upstream.on('error', (error) => {
+          if (!closed && !clientClosed) {
+            emitEvent('browserctl.cdp.upstream_closed', {
+              ...(this.#provider && { 'browserctl.provider': this.#provider }),
+              'error.type': errorClassOf(error),
+            });
+          }
+          finish();
+        });
       },
       finish,
     );
@@ -315,11 +356,11 @@ export class Providers {
       let target: ExternalTarget;
       if (source) {
         await client.ensurePrivate(lease.lease, signal);
-        target = new ExternalTarget(() => client.privateBrowser(lease.lease));
+        target = new ExternalTarget(() => client.privateBrowser(lease.lease), { provider: name });
       } else {
         const ensured = await client.ensure(lease.lease, signal);
         if (ensured.slot !== lease.slot) throw new BrowserctlError('provider_error', 'the provider did not start the leased slot');
-        target = ExternalTarget.legacy(cdpHost!, ensured.port);
+        target = ExternalTarget.legacy(cdpHost!, ensured.port, { provider: name });
       }
       await target.version(signal);
       let confirmed = Date.now();
@@ -415,7 +456,7 @@ export class Providers {
       await client.ensureManaged(lease.lease, mode, signal);
       let target: ExternalTarget | undefined;
       if (mode !== 'sign_in') {
-        target = new ExternalTarget(() => client.privateBrowser(lease.lease));
+        target = new ExternalTarget(() => client.privateBrowser(lease.lease), { provider: name });
         await target.version(signal);
       }
       let confirmed = Date.now();
