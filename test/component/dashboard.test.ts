@@ -929,6 +929,7 @@ describe('dashboard sign-in Connect lifecycle', () => {
       runner,
       audit,
       path: process.env.PATH ?? '/usr/bin:/bin',
+      internalBase: () => 'http://127.0.0.1:1',
       publicBaseUrl: ORIGIN,
       version: '0.0.0',
       idleSeconds: 600,

@@ -10,6 +10,7 @@ import {
   redactText,
   redactToolResult,
   resolveSecretPlaceholders,
+  secretUploadBaseUrl,
   SessionSecretStore,
   substituteBrowserToolArgs,
   UPLOAD_TTL_MS,
@@ -157,5 +158,49 @@ describe('SessionSecretStore', () => {
     assert.deepEqual(store.list('s-1'), []);
     store.deleteSession('s-full');
     assert.deepEqual(store.list('s-full'), []);
+  });
+});
+
+describe('secret upload base URL selection', () => {
+  const internal = 'http://127.0.0.1:8793';
+  const publicOrigin = 'https://browser.example.test/';
+
+  it('uses the canonical loopback listener origin for direct loopback requests', () => {
+    for (const [remote, host] of [
+      ['127.0.0.1', '127.0.0.1:8793'],
+      ['127.0.0.2', 'localhost:8793'],
+      ['::1', '[::1]:8793'],
+      ['::ffff:127.0.0.1', 'LOCALHOST:8793'],
+      ['::FFFF:127.0.0.1', '127.0.0.1:8793'],
+    ]) {
+      assert.equal(secretUploadBaseUrl(remote, { host }, internal, publicOrigin), 'http://127.0.0.1:8793', `${remote} ${host}`);
+    }
+    assert.equal(secretUploadBaseUrl('::1', { host: '[::1]:8793' }, 'http://[::1]:8793/', publicOrigin), 'http://[::1]:8793');
+    assert.equal(secretUploadBaseUrl('127.0.0.1', { host: '127.0.0.1' }, 'http://127.0.0.1:80', publicOrigin), 'http://127.0.0.1');
+  });
+
+  it('falls back to the public origin for proxied, non-loopback, or malformed requests', () => {
+    const cases: Array<[string, string | undefined, Record<string, string | string[] | undefined>, string]> = [
+      ['non-loopback peer', '198.51.100.2', { host: '127.0.0.1:8793' }, internal],
+      ['malformed ipv4-mapped ipv6 peer', '::ffff:::1', { host: '127.0.0.1:8793' }, internal],
+      ['missing peer', undefined, { host: '127.0.0.1:8793' }, internal],
+      ['x-forwarded-for', '127.0.0.1', { host: '127.0.0.1:8793', 'x-forwarded-for': '203.0.113.10' }, internal],
+      ['x-forwarded-host', '127.0.0.1', { host: '127.0.0.1:8793', 'x-forwarded-host': 'browser.example.test' }, internal],
+      ['x-forwarded-proto', '127.0.0.1', { host: '127.0.0.1:8793', 'x-forwarded-proto': 'https' }, internal],
+      ['forwarded header', '127.0.0.1', { host: '127.0.0.1:8793', forwarded: 'proto=https' }, internal],
+      ['x-real-ip', '127.0.0.1', { host: '127.0.0.1:8793', 'x-real-ip': '203.0.113.10' }, internal],
+      ['public host', '127.0.0.1', { host: 'browser.example.test' }, internal],
+      ['wrong port', '127.0.0.1', { host: '127.0.0.1:8792' }, internal],
+      ['missing host', '127.0.0.1', {}, internal],
+      ['malformed host with path', '127.0.0.1', { host: '127.0.0.1:8793/mcp' }, internal],
+      ['malformed host with userinfo', '127.0.0.1', { host: 'user@127.0.0.1:8793' }, internal],
+      ['non-loopback internalBase', '127.0.0.1', { host: '127.0.0.1:8793' }, 'http://198.51.100.5:8793'],
+      ['https internalBase', '127.0.0.1', { host: '127.0.0.1:8793' }, 'https://127.0.0.1:8793'],
+      ['uninitialized port 0', '127.0.0.1', { host: '127.0.0.1:0' }, 'http://127.0.0.1:0'],
+      ['invalid internalBase', '127.0.0.1', { host: '127.0.0.1:8793' }, 'not-a-url'],
+    ];
+    for (const [label, remote, headers, base] of cases) {
+      assert.equal(secretUploadBaseUrl(remote, headers, base, publicOrigin), 'https://browser.example.test', label);
+    }
   });
 });

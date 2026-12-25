@@ -180,7 +180,9 @@ values in MCP tool arguments, command output, or model context, and without
 restarting browserctl or the MCP connection.
 
 1. Call `session_secret_prepare` on a bound session to obtain a single-use
-   `PUT` URL valid for 60 seconds:
+   `PUT` URL valid for 60 seconds. Direct loopback MCP requests receive the
+   server's loopback listener origin (`http://<loopback>:<port>`); proxied or
+   non-loopback MCP requests receive the configured public origin:
    - `{"name":"APP_PASSWORD"}` (default `format: "value"`) accepts a single-value
      file and strips one trailing newline unless `trim_newline: false` is set.
    - `{"format":"env"}` parses `NAME=value` lines (skipping blank lines and `#`

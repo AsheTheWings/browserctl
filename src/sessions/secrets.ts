@@ -30,6 +30,60 @@ interface PendingUpload {
 }
 
 const PLACEHOLDER = /\{\{secret:([^}]*)\}\}/g;
+const FORWARDED_HEADERS = ['forwarded', 'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-real-ip'] as const;
+
+function isLoopbackIp(address: string | undefined): boolean {
+  if (!address) return false;
+  const lower = address.toLowerCase();
+  if (lower === '::1') return true;
+  const ip = lower.startsWith('::ffff:') ? lower.slice(7) : lower;
+  const octets = ip.split('.');
+  if (octets.length !== 4 || octets[0] !== '127') return false;
+  return octets.every((octet) => /^(0|[1-9]\d{0,2})$/.test(octet) && Number(octet) <= 255);
+}
+
+/** Choose the upload base URL for session_secret_prepare: the loopback listener origin for direct loopback MCP requests, otherwise the public origin. */
+export function secretUploadBaseUrl(
+  remoteAddress: string | undefined,
+  headers: Record<string, string | string[] | undefined>,
+  internalBase: string,
+  publicBaseUrl: string,
+): string {
+  const fallback = publicBaseUrl.replace(/\/+$/, '');
+  if (!isLoopbackIp(remoteAddress)) return fallback;
+  if (FORWARDED_HEADERS.some((header) => headers[header] !== undefined)) return fallback;
+  const host = headers.host;
+  if (typeof host !== 'string' || !host || /[\s/@?#\\]/.test(host)) return fallback;
+  let requestOrigin: URL;
+  let listenerOrigin: URL;
+  try {
+    requestOrigin = new URL(`http://${host}`);
+    listenerOrigin = new URL(internalBase);
+  } catch {
+    return fallback;
+  }
+  if (
+    requestOrigin.pathname !== '/' ||
+    requestOrigin.username !== '' ||
+    requestOrigin.password !== '' ||
+    listenerOrigin.protocol !== 'http:' ||
+    listenerOrigin.pathname !== '/' ||
+    listenerOrigin.search !== '' ||
+    listenerOrigin.hash !== '' ||
+    listenerOrigin.username !== '' ||
+    listenerOrigin.password !== ''
+  ) {
+    return fallback;
+  }
+  const listenerHost = listenerOrigin.hostname.replace(/^\[|\]$/g, '');
+  if (!isLoopbackIp(listenerHost)) return fallback;
+  const requestHost = requestOrigin.hostname.replace(/^\[|\]$/g, '');
+  if (requestHost !== 'localhost' && !isLoopbackIp(requestHost)) return fallback;
+  const requestPort = Number(requestOrigin.port || '80');
+  const listenerPort = Number(listenerOrigin.port || '80');
+  if (!Number.isSafeInteger(listenerPort) || listenerPort < 1 || listenerPort > 65535) return fallback;
+  return requestPort === listenerPort ? listenerOrigin.origin : fallback;
+}
 
 /** Parse NAME=value lines (unwrapping matching single or double quotes without escape expansion), skipping blank lines and # comments. */
 export function parseEnvSecrets(text: string): Map<string, string> {

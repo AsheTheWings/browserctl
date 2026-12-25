@@ -393,6 +393,7 @@ describe('agent MCP endpoint', () => {
         managedCapacity: () => ({ total: 4, used: 1, available: 3, queued: 0 }),
       } as any;
       const router = new HttpRouter();
+      let port = 0;
       const endpoint = new McpEndpoint({
         tokens: server.tokens,
         sessions: fakeManager,
@@ -402,12 +403,13 @@ describe('agent MCP endpoint', () => {
         runner: server.runner,
         audit: server.audit,
         path: server.config.path,
+        internalBase: () => `http://127.0.0.1:${port}`,
         publicBaseUrl: 'http://127.0.0.1:1',
         version: '0.0.0',
         idleSeconds: 60,
       });
       endpoint.mount(router);
-      const port = await router.listen('127.0.0.1', 0);
+      port = await router.listen('127.0.0.1', 0);
       const mgmtClient = await mcpClient(port, token);
       try {
         const listed = (await mgmtClient.call('sessions_list')).json();
@@ -472,6 +474,7 @@ describe('agent MCP endpoint', () => {
       },
     } as any;
     const router = new HttpRouter();
+    let port = 0;
     const endpoint = new McpEndpoint({
       tokens: server.tokens,
       sessions: fakeManager,
@@ -481,12 +484,13 @@ describe('agent MCP endpoint', () => {
       runner: server.runner,
       audit: server.audit,
       path: server.config.path,
+      internalBase: () => `http://127.0.0.1:${port}`,
       publicBaseUrl: 'http://127.0.0.1:1',
       version: '0.0.0',
       idleSeconds: 60,
     });
     endpoint.mount(router);
-    const port = await router.listen('127.0.0.1', 0);
+    port = await router.listen('127.0.0.1', 0);
     const client = await mcpClient(port, token);
     try {
       const result = await client.call('session_open', { ephemeral: true });
@@ -578,6 +582,7 @@ describe('agent MCP endpoint', () => {
       },
     } as any;
     const router = new HttpRouter();
+    let port = 0;
     const endpoint = new McpEndpoint({
       tokens: server.tokens,
       sessions: fakeManager,
@@ -587,13 +592,14 @@ describe('agent MCP endpoint', () => {
       runner: server.runner,
       audit: server.audit,
       path: server.config.path,
+      internalBase: () => `http://127.0.0.1:${port}`,
       publicBaseUrl: 'http://127.0.0.1:1',
       version: '0.0.0',
       idleSeconds: 60,
       startWorker: async () => fakeWorker,
     });
     endpoint.mount(router);
-    const port = await router.listen('127.0.0.1', 0);
+    port = await router.listen('127.0.0.1', 0);
     const client = await mcpClient(port, token);
     try {
       const opened = await client.call('session_open', { ephemeral: true });
@@ -690,6 +696,7 @@ describe('agent MCP endpoint', () => {
       },
     } as any;
     const router = new HttpRouter();
+    let port = 0;
     const endpoint = new McpEndpoint({
       tokens: server.tokens,
       sessions: fakeManager,
@@ -699,25 +706,49 @@ describe('agent MCP endpoint', () => {
       runner: server.runner,
       audit: server.audit,
       path: server.config.path,
-      publicBaseUrl: 'http://127.0.0.1:1',
+      internalBase: () => `http://127.0.0.1:${port}`,
+      publicBaseUrl: 'https://browser.example.test',
       version: '0.0.0',
       idleSeconds: 60,
       startWorker: async () => fakeWorker,
     });
     endpoint.mount(router);
-    const port = await router.listen('127.0.0.1', 0);
+    port = await router.listen('127.0.0.1', 0);
     const client = await mcpClient(port, token);
     try {
       const opened = await client.call('session_open', { ephemeral: true });
       assert.equal(opened.isError, false);
       assert.equal(opened.json().takeover, false);
-      assert.equal(opened.json().dashboard_url, 'http://127.0.0.1:1/dashboard/');
+      assert.equal(opened.json().dashboard_url, 'https://browser.example.test/dashboard/');
       const status = (await client.call('session_status')).json();
       assert.equal(status.takeover, false);
-      assert.equal(status.dashboard_url, 'http://127.0.0.1:1/dashboard/');
+      assert.equal(status.dashboard_url, 'https://browser.example.test/dashboard/');
       const prep = (await client.call('session_secret_prepare', { format: 'env', name: 'APP_PASS' })).json();
-      const put = await fetch(`http://127.0.0.1:${port}${prep.path}`, { method: 'PUT', body: "APP_PASS='top-secret-val'\n" });
+      assert.equal(prep.url, `http://127.0.0.1:${port}${prep.path}`);
+      const put = await fetch(prep.url, { method: 'PUT', body: "APP_PASS='top-secret-val'\n" });
       assert.equal(put.status, 200);
+
+      // A reverse-proxied MCP request receives the public origin instead of the loopback listener.
+      const proxiedRes = await post(
+        port,
+        {
+          authorization: `Bearer ${token}`,
+          'mcp-session-id': client.transport.sessionId!,
+          'x-forwarded-proto': 'https',
+          'x-forwarded-for': '203.0.113.10',
+        },
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 99,
+          method: 'tools/call',
+          params: { name: 'session_secret_prepare', arguments: { name: 'PROXY_PASS' } },
+        }),
+      );
+      assert.equal(proxiedRes.status, 200);
+      const proxiedBody = await proxiedRes.text();
+      const proxiedData = proxiedBody.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim() ?? proxiedBody;
+      const proxiedPayload = JSON.parse(JSON.parse(proxiedData).result.content[0].text);
+      assert.equal(proxiedPayload.url, `https://browser.example.test${proxiedPayload.path}`);
 
       const small = await client.call('browser_navigate', { url: './small.yml' });
       assert.match(small.text, /```yaml\n- textbox "Password": <secret>APP_PASS<\/secret>\n- button "Save" \[ref=e7\]\n```/);
@@ -794,6 +825,7 @@ describe('agent MCP endpoint', () => {
     } as any;
     const fakeWorker = { exited: new Promise<void>(() => undefined), stop: async () => undefined, call: async () => ({ content: [{ type: 'text', text: 'ok' }] }) } as any;
     const router = new HttpRouter();
+    let port = 0;
     const endpoint = new McpEndpoint({
       tokens: server.tokens,
       sessions: fakeManager,
@@ -803,13 +835,14 @@ describe('agent MCP endpoint', () => {
       runner: server.runner,
       audit: server.audit,
       path: server.config.path,
+      internalBase: () => `http://127.0.0.1:${port}`,
       publicBaseUrl: 'http://127.0.0.1:1',
       version: '0.0.0',
       idleSeconds: 60,
       startWorker: async () => fakeWorker,
     });
     endpoint.mount(router);
-    const port = await router.listen('127.0.0.1', 0);
+    port = await router.listen('127.0.0.1', 0);
     const client = await mcpClient(port, token);
     try {
       // Denied before opening when client lacks loopback permission
@@ -929,6 +962,7 @@ describe('agent MCP endpoint', () => {
     } as any;
 
     const router = new HttpRouter();
+    let port = 0;
     const endpoint = new McpEndpoint({
       tokens: server.tokens,
       sessions: fakeManager,
@@ -938,7 +972,8 @@ describe('agent MCP endpoint', () => {
       runner: server.runner,
       audit: server.audit,
       path: server.config.path,
-      publicBaseUrl: 'http://127.0.0.1:1',
+      internalBase: () => `http://127.0.0.1:${port}`,
+      publicBaseUrl: 'https://browser.example.test',
       version: '0.0.0',
       idleSeconds: 60,
       startWorker: async (options) => {
@@ -954,7 +989,7 @@ describe('agent MCP endpoint', () => {
       },
     });
     endpoint.mount(router);
-    const port = await router.listen('127.0.0.1', 0);
+    port = await router.listen('127.0.0.1', 0);
 
     // Helper simulating a stateless per-call client: fresh MCP connection, one tool call, immediate DELETE.
     async function oneShot(clientToken: string, toolName: string, args: Record<string, unknown> = {}) {
@@ -1046,7 +1081,28 @@ describe('agent MCP endpoint', () => {
       assert.equal(Buffer.from(getFileRes.json().content_base64, 'base64').toString('utf8'), 'hello');
 
       const prep = (await oneShot(tokenA, 'session_secret_prepare', { session_id: first.id, name: 'PASS' })).json();
-      assert.equal((await fetch(`http://127.0.0.1:${port}${prep.path}`, { method: 'PUT', body: 's3cr3t' })).status, 200);
+      assert.equal(prep.url, `http://127.0.0.1:${port}${prep.path}`);
+      assert.equal((await fetch(prep.url, { method: 'PUT', body: 's3cr3t' })).status, 200);
+
+      // Stateless proxied MCP call receives the public origin.
+      const proxiedInit = await post(port, { authorization: `Bearer ${tokenA}`, 'x-forwarded-proto': 'https' });
+      assert.equal(proxiedInit.status, 200);
+      const proxiedSid = proxiedInit.headers.get('mcp-session-id')!;
+      const proxiedPrepRes = await post(
+        port,
+        { authorization: `Bearer ${tokenA}`, 'mcp-session-id': proxiedSid, 'x-forwarded-proto': 'https' },
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'session_secret_prepare', arguments: { session_id: first.id, name: 'PROXY_PASS' } },
+        }),
+      );
+      assert.equal(proxiedPrepRes.status, 200);
+      const proxiedPrepText = await proxiedPrepRes.text();
+      const proxiedPrepData = proxiedPrepText.split('\n').find((line) => line.startsWith('data:'))?.slice(5).trim() ?? proxiedPrepText;
+      const proxiedPrep = JSON.parse(JSON.parse(proxiedPrepData).result.content[0].text);
+      assert.equal(proxiedPrep.url, `https://browser.example.test${proxiedPrep.path}`);
       assert.deepEqual((await oneShot(tokenA, 'session_secrets_list', { session_id: first.id })).json(), { secrets: ['PASS'] });
       const typed = await oneShot(tokenA, 'browser_type', { session_id: first.id, target: 'e1', text: '{{secret:PASS}}' });
       assert.equal(typed.isError, false, typed.text);
