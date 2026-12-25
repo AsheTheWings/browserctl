@@ -1,6 +1,7 @@
 // The agent MCP endpoint: streamable HTTP at /mcp, one MCP connection per client session id, each binding at most
 // one browser session whose Playwright MCP worker serves the allowlisted browser tools.
 
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Span } from '@opentelemetry/api';
@@ -30,6 +31,7 @@ import {
   redactToolResult,
   SECRET_CAPABILITY,
   SECRET_NAME,
+  secretUploadBaseUrl,
   SessionSecretStore,
   substituteBrowserToolArgs,
   UPLOAD_TTL_MS,
@@ -62,6 +64,7 @@ export interface EndpointOptions {
   runner: TaskRunner;
   audit: AuditLog;
   path: string;
+  internalBase: () => string;
   publicBaseUrl: string;
   version: string;
   /** A connection without a bound session and without requests for this long is dropped. */
@@ -392,6 +395,7 @@ export class McpEndpoint {
   readonly #detached = new Map<string, DetachedSession>();
   readonly #recentCloses = new Map<string, RecentClose>();
   readonly #secrets = new SessionSecretStore();
+  readonly #requestBase = new AsyncLocalStorage<string>();
   #sweeper: NodeJS.Timeout | undefined;
 
   constructor(options: EndpointOptions) {
@@ -536,6 +540,12 @@ export class McpEndpoint {
     connection ??= await this.#connect(client);
     connection.lastSeen = Date.now();
     if (connection.session) this.#options.sessions.touch(connection.session);
+    const uploadBase = secretUploadBaseUrl(
+      request.socket.remoteAddress,
+      request.headers,
+      this.#options.internalBase(),
+      this.#options.publicBaseUrl,
+    );
     if (request.method === 'GET') {
       connection.activeStreams += 1;
       let released = false;
@@ -548,14 +558,14 @@ export class McpEndpoint {
       response.once('close', release);
       response.once('finish', release);
       try {
-        await connection.transport.handleRequest(request, response, body);
+        await this.#requestBase.run(uploadBase, () => connection.transport.handleRequest(request, response, body));
       } catch (error) {
         release();
         throw error;
       }
       return;
     }
-    await connection.transport.handleRequest(request, response, body);
+    await this.#requestBase.run(uploadBase, () => connection.transport.handleRequest(request, response, body));
   }
 
   async #connect(client: string): Promise<Connection> {
@@ -853,7 +863,7 @@ export class McpEndpoint {
           trimNewline,
         });
         const uploadPath = `/session-secrets/${capability}`;
-        const base = this.#options.publicBaseUrl.replace(/\/+$/, '');
+        const base = this.#requestBase.getStore() ?? this.#options.publicBaseUrl.replace(/\/+$/, '');
         return text({
           url: `${base}${uploadPath}`,
           path: uploadPath,

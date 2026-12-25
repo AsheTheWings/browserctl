@@ -139,6 +139,7 @@ describe('LoopbackProxy', () => {
     const router = new HttpRouter();
     const fakeSession = { id: 's-loopback0001', state: 'ready', loopbackProxy: proxy } as any;
     const fakeWorker = { call: async () => ({ content: [] }), stop: async () => undefined, exited: new Promise(() => undefined) } as any;
+    let port = 0;
     const endpoint = new McpEndpoint({
       tokens: server.tokens,
       sessions: {
@@ -156,12 +157,13 @@ describe('LoopbackProxy', () => {
       runner: server.runner,
       audit: server.audit,
       path: server.config.path,
+      internalBase: () => `http://127.0.0.1:${port}`,
       publicBaseUrl: 'http://127.0.0.1:1',
       version: '0.0.0',
       idleSeconds: 60,
     });
     endpoint.mount(router);
-    const port = await router.listen('127.0.0.1', 0);
+    port = await router.listen('127.0.0.1', 0);
     const token = await server.tokens.create('loopback-agent');
     const client = await mcpClient(port, token);
     try {

@@ -384,13 +384,15 @@ describe('agent MCP sessions', () => {
       const prepPass = (await a.client.call('session_secret_prepare', { name: 'APP_PASS' })).json();
       assert.equal(prepPass.method, 'PUT');
       assert.match(prepPass.path, /^\/session-secrets\/[A-Za-z0-9_-]{43}$/);
-      const putPass = await fetch(`http://127.0.0.1:${server.port}${prepPass.path}`, { method: 'PUT', body: `${secretPass}\n` });
+      assert.equal(prepPass.url, `http://127.0.0.1:${server.port}${prepPass.path}`);
+      const putPass = await fetch(prepPass.url, { method: 'PUT', body: `${secretPass}\n` });
       assert.equal(putPass.status, 200);
       assert.deepEqual(await putPass.json(), { loaded: ['APP_PASS'] });
-      assert.equal((await fetch(`http://127.0.0.1:${server.port}${prepPass.path}`, { method: 'PUT', body: 'retry' })).status, 404);
+      assert.equal((await fetch(prepPass.url, { method: 'PUT', body: 'retry' })).status, 404);
 
       const prepEnv = (await a.client.call('session_secret_prepare', { format: 'env' })).json();
-      const putEnv = await fetch(`http://127.0.0.1:${server.port}${prepEnv.path}`, {
+      assert.equal(prepEnv.url, `http://127.0.0.1:${server.port}${prepEnv.path}`);
+      const putEnv = await fetch(prepEnv.url, {
         method: 'PUT',
         body: `# credentials\nAPP_USER=${secretUser}\nAPP_TOKEN=${secretToken}\n`,
       });
