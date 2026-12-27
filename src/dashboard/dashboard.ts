@@ -18,7 +18,7 @@ import { MANAGED_PROVIDER, SOURCE_TYPES } from '../providers/sources.ts';
 import type { RecordingStore } from '../recordings/store.ts';
 import { notFound, readBody, refuseUpgrade, sendError, sendJson, type HttpRouter } from '../server/http.ts';
 import { sessionProvider, type Session, type SessionManager } from '../sessions/manager.ts';
-import { isDisplayBrowser, isTakeoverBrowser, isWindowBrowser } from '../browser/display.ts';
+import { isDisplayBrowser, isWindowBrowser } from '../browser/display.ts';
 import type { ServiceChecks } from '../tasks/checks.ts';
 import type { RunLog } from '../tasks/runs.ts';
 import type { TaskStore } from '../tasks/store.ts';
@@ -26,7 +26,7 @@ import { emitEvent, inSpan } from '../telemetry/signals.ts';
 import { COOKIE, type DashboardAuth, SESSION_SECONDS, cookieValue, dashboardActor, sameOrigin } from './auth.ts';
 import type { PasswordSignIn } from './password.ts';
 import { CALLBACK_PATH, type GithubSignIn, STATE_COOKIE, STATE_SECONDS } from './github.ts';
-import { sessionView, streamWindowVideo, type LiveStreamHandle } from './live.ts';
+import { canTakeoverSession, sessionView, streamWindowVideo, type LiveStreamHandle } from './live.ts';
 import { socketViewer, type Screencast, type Screencasts, type Stream } from './screencast.ts';
 import { bridgeRemoteVnc, bridgeVnc } from './vnc.ts';
 
@@ -544,7 +544,7 @@ export class Dashboard {
           createdAt: new Date(session.createdAt).toISOString(),
           state: session.state,
           view: sessionView(session),
-          canTakeover: session.purpose === 'agent' && isTakeoverBrowser(session.browser),
+          canTakeover: canTakeoverSession(session),
           takeover: Boolean(session.takeover),
         };
       }),

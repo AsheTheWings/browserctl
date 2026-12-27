@@ -22,6 +22,7 @@ const USAGE = `usage:
   browserctl admin tokens cdp <name> allow|deny
   browserctl admin tokens skip-recording <name> allow|deny
   browserctl admin tokens live-view <name> allow|deny
+  browserctl admin tokens takeover <name> allow|deny
   browserctl admin profiles move <name> <provider>
   browserctl admin sessions list
   browserctl admin sessions close <id> [--force]
@@ -122,6 +123,9 @@ function parseAdmin(argv: string[]): AdminCommand | undefined {
   }
   if (group === 'tokens' && action === 'live-view' && name && extra.length === 1 && (extra[0] === 'allow' || extra[0] === 'deny')) {
     return { key: 'tokens.live_view', args: { name, allowed: extra[0] === 'allow' }, print: (_result, output) => output.out(`${name}: live view ${extra[0] === 'allow' ? 'allowed' : 'denied'}`) };
+  }
+  if (group === 'tokens' && action === 'takeover' && name && extra.length === 1 && (extra[0] === 'allow' || extra[0] === 'deny')) {
+    return { key: 'tokens.takeover', args: { name, allowed: extra[0] === 'allow' }, print: (_result, output) => output.out(`${name}: takeover ${extra[0] === 'allow' ? 'allowed' : 'denied'}`) };
   }
   if (group === 'profiles' && action === 'move' && name && extra.length === 1 && extra[0]) {
     return {

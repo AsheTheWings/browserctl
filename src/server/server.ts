@@ -239,6 +239,7 @@ export class BrowserctlServer {
     await this.mcpOAuth?.load();
     this.tokens.onRevoked((client) => {
       this.api.closeClientLiveView(client, 'revoked');
+      void this.api.closeClientTakeover(client);
       void this.mcp.closeClient(client);
       void this.sessions.closeClient(client, 'revoked');
     });
@@ -334,6 +335,14 @@ export class BrowserctlServer {
       await this.tokens.setLiveView(client, args.allowed);
       if (!args.allowed) this.api.closeClientLiveView(client, 'revoked');
       await this.audit.record(ADMIN_CLIENT, 'token.live_view', client, { allowed: args.allowed });
+      return { name: client, allowed: args.allowed };
+    });
+    this.admin.handle('tokens.takeover', async (args) => {
+      const client = name(args);
+      if (typeof args.allowed !== 'boolean') throw new BrowserctlError('invalid_request', 'allowed must be true or false');
+      await this.tokens.setTakeover(client, args.allowed);
+      if (!args.allowed) await this.api.closeClientTakeover(client);
+      await this.audit.record(ADMIN_CLIENT, 'token.takeover', client, { allowed: args.allowed });
       return { name: client, allowed: args.allowed };
     });
     this.admin.handle('tokens.revoke', async (args) => {

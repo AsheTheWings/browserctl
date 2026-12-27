@@ -16,6 +16,7 @@ export interface ClientRecord {
   cdp?: true;
   skipRecording?: true;
   liveView?: true;
+  takeover?: true;
 }
 
 interface TokenFile {
@@ -58,7 +59,8 @@ export class TokenStore {
       (client.stateless === undefined || client.stateless === true) &&
       (client.cdp === undefined || client.cdp === true) &&
       (client.skipRecording === undefined || client.skipRecording === true) &&
-      (client.liveView === undefined || client.liveView === true);
+      (client.liveView === undefined || client.liveView === true) &&
+      (client.takeover === undefined || client.takeover === true);
     const nameable = (client: ClientRecord) => CLIENT_NAME.test(client.name) && !RESERVED_NAMES.has(client.name);
     if (
       !Array.isArray(clients) ||
@@ -211,6 +213,23 @@ export class TokenStore {
         if (client.name !== name) return client;
         const { liveView: _liveView, ...identity } = client;
         return { ...identity, ...(allowed && { liveView: true as const }) };
+      });
+      await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
+      this.#clients = clients;
+    });
+  }
+
+  canTakeover(name: string): boolean {
+    return this.#clients.some((client) => client.name === name && client.takeover === true);
+  }
+
+  setTakeover(name: string, allowed: boolean): Promise<void> {
+    return this.#serializer.run(async () => {
+      if (!this.has(name)) throw new BrowserctlError('not_found', `no client ${name}`);
+      const clients = this.#clients.map((client) => {
+        if (client.name !== name) return client;
+        const { takeover: _takeover, ...identity } = client;
+        return { ...identity, ...(allowed && { takeover: true as const }) };
       });
       await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
       this.#clients = clients;

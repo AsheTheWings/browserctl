@@ -269,6 +269,47 @@ describe('admin CLI and token store', () => {
     assert.deepEqual(records.map((r) => r.detail?.allowed), [true, false]);
   });
 
+  it('toggles takeover access and closes client takeovers on deny/revoke', async () => {
+    const { lines, output } = capture();
+    assert.equal(await main(['admin', 'tokens', 'create', 'agent-takeover'], environment, output), 0);
+
+    const persisted = new TokenStore(server.config.stateDirectory);
+    await persisted.load();
+    assert.equal(persisted.canTakeover('agent-takeover'), false);
+
+    assert.equal(await main(['admin', 'tokens', 'takeover', 'agent-takeover', 'invalid'], environment, output), 2);
+    assert.equal(await main(['admin', 'tokens', 'takeover', 'missing', 'allow'], environment, output), 1);
+    assert.equal(await main(['admin', 'tokens', 'takeover', 'agent-takeover', 'allow'], environment, output), 0);
+    assert.equal(lines.out.at(-1), 'agent-takeover: takeover allowed');
+    await persisted.load();
+    assert.equal(persisted.canTakeover('agent-takeover'), true);
+
+    const closedTakeovers: Array<{ client: string; reason: string | undefined }> = [];
+    const origCloseTakeover = server.api.closeClientTakeover.bind(server.api);
+    server.api.closeClientTakeover = async (client, reason) => {
+      closedTakeovers.push({ client, reason });
+      return origCloseTakeover(client, reason);
+    };
+    try {
+      assert.equal(await main(['admin', 'tokens', 'takeover', 'agent-takeover', 'deny'], environment, output), 0);
+      assert.equal(lines.out.at(-1), 'agent-takeover: takeover denied');
+      await persisted.load();
+      assert.equal(persisted.canTakeover('agent-takeover'), false);
+      assert.deepEqual(closedTakeovers, [{ client: 'agent-takeover', reason: undefined }]);
+
+      assert.equal(await main(['admin', 'tokens', 'revoke', 'agent-takeover'], environment, output), 0);
+      assert.deepEqual(closedTakeovers, [
+        { client: 'agent-takeover', reason: undefined },
+        { client: 'agent-takeover', reason: undefined },
+      ]);
+    } finally {
+      server.api.closeClientTakeover = origCloseTakeover;
+    }
+
+    const records = (await server.audit.read()).filter((r) => r.action === 'token.takeover' && r.subject === 'agent-takeover');
+    assert.deepEqual(records.map((r) => r.detail?.allowed), [true, false]);
+  });
+
   it('reports a server that is not running', async () => {
     const { lines, output } = capture();
     assert.equal(await main(['admin', 'tokens', 'list'], adminEnvironment(join(run.path, 'elsewhere')), output), 1);
