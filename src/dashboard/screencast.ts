@@ -132,6 +132,7 @@ export class Screencast {
 
   /** Add a viewer, which gets the latest frame at once; returns a function that removes it. */
   watch(viewer: Viewer): () => void {
+    if (this.#closed) return () => undefined;
     this.#viewers.set(viewer, 0);
     if (this.#last) this.#deliver(viewer, this.#last);
     if (!this.#cdp && !this.#starting) {
@@ -153,10 +154,17 @@ export class Screencast {
     for (const listener of this.#closeListeners.splice(0)) listener();
   }
 
-  /** Call a listener when the screencast ends for good. */
-  onClose(listener: () => void): void {
-    if (this.#closed) listener();
-    else this.#closeListeners.push(listener);
+  /** Call a listener when the screencast ends for good; returns a function that removes it. */
+  onClose(listener: () => void): () => void {
+    if (this.#closed) {
+      listener();
+      return () => undefined;
+    }
+    this.#closeListeners.push(listener);
+    return () => {
+      const index = this.#closeListeners.indexOf(listener);
+      if (index >= 0) this.#closeListeners.splice(index, 1);
+    };
   }
 
   get closed(): boolean {

@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { PassThrough } from 'node:stream';
 import { WebSocket } from 'ws';
 import { SessionApiEndpoint } from '../../src/api/sessions.ts';
 import { AuditLog } from '../../src/audit.ts';
-import { TokenStore } from '../../src/auth/tokens.ts';
+import { hashToken, TokenStore } from '../../src/auth/tokens.ts';
 import { ManagedTarget, Relay } from '../../src/browser/relay.ts';
+import type { Screencasts, Viewer } from '../../src/dashboard/screencast.ts';
 import { BrowserctlError } from '../../src/errors.ts';
 import { ProfileStore } from '../../src/profiles/store.ts';
 import { Providers } from '../../src/providers/external.ts';
@@ -61,6 +63,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
   let audit: AuditLog;
   let profiles: ProfileStore;
   let providers: Providers;
+  let screencasts: Screencasts;
   let api: SessionApiEndpoint;
   let port: number;
   let base: string;
@@ -68,6 +71,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
   const liveSessions = new Map<string, Session>();
   const browsers = new Map<string, FakeBrowser>();
   const closeListeners: Array<(session: Session, reason: CloseReason) => void> = [];
+  const fakeScreencasts = new Map<string, { viewers: Set<Viewer>; lastStream: string | undefined; unwatched: number; closed: boolean; closeListeners: Array<() => void> }>();
   let maxSlots = 4;
   let onOpenHook: ((client: string, session: Session) => Promise<void> | void) | undefined;
 
@@ -150,6 +154,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
   let tokenA: string;
   let tokenB: string;
   let tokenNoCdp: string;
+  let tokenLiveOnly: string;
 
   before(async () => {
     telemetry = memoryTelemetry();
@@ -161,6 +166,36 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
     profiles = new ProfileStore(join(run.path, 'state'));
     await profiles.create('x-reader', 'test');
     providers = new Providers([], { onLeaseLost: () => undefined });
+    screencasts = {
+      forSession: (session: Session) => {
+        const entry = fakeScreencasts.get(session.id);
+        if (!entry) return undefined;
+        return {
+          get closed() {
+            return entry.closed;
+          },
+          watch: (viewer: Viewer) => {
+            if (entry.closed) return () => undefined;
+            entry.viewers.add(viewer);
+            entry.lastStream = viewer.stream;
+            return () => {
+              if (entry.viewers.delete(viewer)) entry.unwatched++;
+            };
+          },
+          onClose: (listener: () => void) => {
+            if (entry.closed) {
+              listener();
+              return () => undefined;
+            }
+            entry.closeListeners.push(listener);
+            return () => {
+              const index = entry.closeListeners.indexOf(listener);
+              if (index >= 0) entry.closeListeners.splice(index, 1);
+            };
+          },
+        };
+      },
+    } as unknown as Screencasts;
     relay = new Relay('http://127.0.0.1:8790');
     router = new HttpRouter();
     const sessions = makeFakeSessions();
@@ -169,6 +204,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
       sessions,
       profiles,
       providers,
+      screencasts,
       audit,
       publicBaseUrl: 'http://127.0.0.1:8790',
     });
@@ -183,6 +219,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
     tokenB = await tokens.create('svc-b');
     await tokens.setCdp('svc-b', true);
     tokenNoCdp = await tokens.create('mcp-only');
+    tokenLiveOnly = await tokens.create('live-only', undefined, { liveView: true });
   });
 
   after(async () => {
@@ -561,6 +598,7 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
       sessions: httpsSessions,
       profiles,
       providers,
+      screencasts,
       audit,
       publicBaseUrl: 'https://browserctl.example.test',
     });
@@ -631,5 +669,288 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
       'expected browserctl.api.request span to inherit incoming W3C traceparent traceId',
     );
     assertCataloged(recorded);
+  });
+
+  describe('client live-view endpoints (/v1/sessions/:id/live/*)', () => {
+    const waitFor = async (check: () => boolean, timeoutMs = 2_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!check()) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for condition');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    it('enforces 401 unauthenticated, 403 missing liveView, 404 non-owner/unknown, and 400 invalid input', async () => {
+      const created = await fetch(`${base}/v1/sessions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ephemeral: true }),
+      });
+      assert.equal(created.status, 201);
+      const { id, view } = (await created.json()) as { id: string; view: string };
+      assert.equal(view, 'screencast');
+      try {
+        for (const suffix of ['window', 'screencast']) {
+          assert.equal((await fetch(`${base}/v1/sessions/${id}/live/${suffix}`)).status, 401);
+          assert.equal((await fetch(`${base}/v1/sessions/${id}/live/${suffix}`, { headers: { authorization: 'Bearer bctl_invalid' } })).status, 401);
+          assert.equal((await fetch(`${base}/v1/sessions/${id}/live/${suffix}`, { headers: { authorization: `Bearer ${tokenA}` } })).status, 403);
+          assert.equal((await fetch(`${base}/v1/sessions/${id}/live/${suffix}`, { headers: { authorization: `Bearer ${tokenLiveOnly}` } })).status, 404);
+          assert.equal((await fetch(`${base}/v1/sessions/s-000000000000/live/${suffix}`, { headers: { authorization: `Bearer ${tokenLiveOnly}` } })).status, 404);
+          assert.equal((await fetch(`${base}/v1/sessions/not-an-id/live/${suffix}`, { headers: { authorization: `Bearer ${tokenLiveOnly}` } })).status, 400);
+          assert.equal((await fetch(`${base}/v1/sessions/${id}/live/${suffix}`, { method: 'POST', headers: { authorization: `Bearer ${tokenLiveOnly}` } })).status, 405);
+        }
+        assert.equal((await fetch(`${base}/v1/sessions/${id}/live/screencast?stream=bogus`, { headers: { authorization: `Bearer ${tokenLiveOnly}` } })).status, 400);
+      } finally {
+        await fetch(`${base}/v1/sessions/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokenA}` } });
+      }
+    });
+
+    it('streams window video with no-store, rejects unsupported sessions with 409, and stops capture on disconnect', async () => {
+      await tokens.setLiveView('svc-a', true);
+      const created = await fetch(`${base}/v1/sessions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ephemeral: true }),
+      });
+      assert.equal(created.status, 201);
+      const { id } = (await created.json()) as { id: string };
+      const session = liveSessions.get(id)!;
+      try {
+        // Without captureWindow, window view is unsupported -> 409.
+        const unsupported = await fetch(`${base}/v1/sessions/${id}/live/window`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(unsupported.status, 409);
+
+        let stopped = 0;
+        const stream = new PassThrough();
+        (session.browser as unknown as Record<string, unknown>).captureWindow = () => ({
+          stream,
+          stop: () => {
+            stopped++;
+            stream.destroy();
+          },
+          onError: () => undefined,
+        });
+        const detail = await fetch(`${base}/v1/sessions/${id}`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(detail.status, 200);
+        assert.equal(((await detail.json()) as { view: string }).view, 'window');
+
+        const abort = new AbortController();
+        const res = await fetch(`${base}/v1/sessions/${id}/live/window`, {
+          headers: { authorization: `Bearer ${tokenA}` },
+          signal: abort.signal,
+        });
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('content-type'), 'video/mp4');
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+        const payload = Buffer.from('ftypmp42');
+        stream.write(payload);
+        const reader = res.body!.getReader();
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        assert.deepEqual(Buffer.from(chunk.value!), payload);
+        abort.abort();
+        await waitFor(() => stopped > 0);
+      } finally {
+        await tokens.setLiveView('svc-a', false);
+        await fetch(`${base}/v1/sessions/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokenA}` } });
+      }
+    });
+
+    it('streams multipart MJPEG screencast frames, honors stream=focused|grid, rejects unsupported with 409, and unwatches on disconnect', async () => {
+      await tokens.setLiveView('svc-a', true);
+      const created = await fetch(`${base}/v1/sessions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ephemeral: true }),
+      });
+      assert.equal(created.status, 201);
+      const { id } = (await created.json()) as { id: string };
+      try {
+        const unsupported = await fetch(`${base}/v1/sessions/${id}/live/screencast`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(unsupported.status, 409);
+
+        const state = { viewers: new Set<Viewer>(), lastStream: undefined as string | undefined, unwatched: 0, closed: false, closeListeners: [] as Array<() => void> };
+        fakeScreencasts.set(id, state);
+
+        const abort = new AbortController();
+        const res = await fetch(`${base}/v1/sessions/${id}/live/screencast?stream=grid`, {
+          headers: { authorization: `Bearer ${tokenA}` },
+          signal: abort.signal,
+        });
+        assert.equal(res.status, 200);
+        assert.match(res.headers.get('content-type') ?? '', /^multipart\/x-mixed-replace; boundary=/);
+        assert.equal(res.headers.get('cache-control'), 'no-store');
+        await waitFor(() => state.viewers.size === 1);
+        assert.equal(state.lastStream, 'grid');
+
+        const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+        for (const viewer of state.viewers) viewer.send({ jpeg, timestamp: Date.now() });
+        const reader = res.body!.getReader();
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        const text = Buffer.from(chunk.value!).toString('latin1');
+        assert.match(text, /Content-Type: image\/jpeg\r\nContent-Length: 4\r\n\r\n/);
+        abort.abort();
+        await waitFor(() => state.unwatched === 1 && state.viewers.size === 0 && state.closeListeners.length === 0);
+      } finally {
+        fakeScreencasts.delete(id);
+        await tokens.setLiveView('svc-a', false);
+        await fetch(`${base}/v1/sessions/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokenA}` } });
+      }
+    });
+
+    it('closes active window and screencast streams on closeClientLiveView and rejects closed screencasts with 409', async () => {
+      await tokens.setLiveView('svc-a', true);
+      const created = await fetch(`${base}/v1/sessions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ephemeral: true }),
+      });
+      assert.equal(created.status, 201);
+      const { id } = (await created.json()) as { id: string };
+      const session = liveSessions.get(id)!;
+      let windowStopped = 0;
+      const winStream = new PassThrough();
+      (session.browser as unknown as Record<string, unknown>).captureWindow = () => ({
+        stream: winStream,
+        stop: () => {
+          windowStopped++;
+          winStream.destroy();
+        },
+        onError: () => undefined,
+      });
+      const scState = { viewers: new Set<Viewer>(), lastStream: undefined as string | undefined, unwatched: 0, closed: false, closeListeners: [] as Array<() => void> };
+      fakeScreencasts.set(id, scState);
+      try {
+        const winRes = await fetch(`${base}/v1/sessions/${id}/live/window`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(winRes.status, 200);
+        winStream.write(Buffer.from('ftyp'));
+        const winReader = winRes.body!.getReader();
+        assert.equal((await winReader.read()).done, false);
+
+        const scRes = await fetch(`${base}/v1/sessions/${id}/live/screencast`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(scRes.status, 200);
+        await waitFor(() => scState.viewers.size === 1 && scState.closeListeners.length === 1);
+        const scReader = scRes.body!.getReader();
+
+        api.closeClientLiveView('svc-a', 'revoked');
+        await waitFor(() => windowStopped >= 1 && scState.unwatched === 1 && scState.viewers.size === 0 && scState.closeListeners.length === 0);
+        await assert.rejects(() => winReader.read());
+        await assert.rejects(() => scReader.read());
+
+        // Already-closed screencast returns 409 before sending 200 headers.
+        scState.closed = true;
+        const closedRes = await fetch(`${base}/v1/sessions/${id}/live/screencast`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(closedRes.status, 409);
+        assert.equal(scState.viewers.size, 0);
+        assert.equal(scState.closeListeners.length, 0);
+      } finally {
+        fakeScreencasts.delete(id);
+        await tokens.setLiveView('svc-a', false);
+        await fetch(`${base}/v1/sessions/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokenA}` } });
+      }
+    });
+
+    it('closes active streams on session close, screencast close, and api.stop()', async () => {
+      await tokens.setLiveView('svc-a', true);
+      const openWithWindow = async () => {
+        const created = await fetch(`${base}/v1/sessions`, {
+          method: 'POST',
+          headers: { authorization: `Bearer ${tokenA}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ ephemeral: true }),
+        });
+        assert.equal(created.status, 201);
+        const { id } = (await created.json()) as { id: string };
+        const session = liveSessions.get(id)!;
+        const state = { stopped: 0, stream: new PassThrough() };
+        (session.browser as unknown as Record<string, unknown>).captureWindow = () => ({
+          stream: state.stream,
+          stop: () => {
+            state.stopped++;
+            state.stream.destroy();
+          },
+          onError: () => undefined,
+        });
+        return { id, state };
+      };
+
+      // 1) sessions.onClose closes active window stream cleanly.
+      const first = await openWithWindow();
+      const winRes1 = await fetch(`${base}/v1/sessions/${first.id}/live/window`, { headers: { authorization: `Bearer ${tokenA}` } });
+      assert.equal(winRes1.status, 200);
+      first.state.stream.write(Buffer.from('ftyp'));
+      const winReader1 = winRes1.body!.getReader();
+      assert.equal((await winReader1.read()).done, false);
+      await fetch(`${base}/v1/sessions/${first.id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokenA}` } });
+      await waitFor(() => first.state.stopped >= 1);
+      assert.equal((await winReader1.read()).done, true);
+
+      // 2) screencast.onClose closes active screencast stream cleanly.
+      const second = await openWithWindow();
+      const scState2 = { viewers: new Set<Viewer>(), lastStream: undefined as string | undefined, unwatched: 0, closed: false, closeListeners: [] as Array<() => void> };
+      fakeScreencasts.set(second.id, scState2);
+      const scRes2 = await fetch(`${base}/v1/sessions/${second.id}/live/screencast`, { headers: { authorization: `Bearer ${tokenA}` } });
+      assert.equal(scRes2.status, 200);
+      await waitFor(() => scState2.viewers.size === 1 && scState2.closeListeners.length === 1);
+      const scReader2 = scRes2.body!.getReader();
+      scState2.closed = true;
+      for (const listener of [...scState2.closeListeners]) listener();
+      await waitFor(() => scState2.unwatched === 1 && scState2.viewers.size === 0 && scState2.closeListeners.length === 0);
+      assert.equal((await scReader2.read()).done, true);
+      fakeScreencasts.delete(second.id);
+      await fetch(`${base}/v1/sessions/${second.id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokenA}` } });
+
+      // 3) api.stop() closes active window and screencast streams on shutdown.
+      const third = await openWithWindow();
+      const scState3 = { viewers: new Set<Viewer>(), lastStream: undefined as string | undefined, unwatched: 0, closed: false, closeListeners: [] as Array<() => void> };
+      fakeScreencasts.set(third.id, scState3);
+      try {
+        const winRes3 = await fetch(`${base}/v1/sessions/${third.id}/live/window`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(winRes3.status, 200);
+        third.state.stream.write(Buffer.from('ftyp'));
+        const winReader3 = winRes3.body!.getReader();
+        assert.equal((await winReader3.read()).done, false);
+
+        const scRes3 = await fetch(`${base}/v1/sessions/${third.id}/live/screencast`, { headers: { authorization: `Bearer ${tokenA}` } });
+        assert.equal(scRes3.status, 200);
+        await waitFor(() => scState3.viewers.size === 1 && scState3.closeListeners.length === 1);
+        const scReader3 = scRes3.body!.getReader();
+
+        api.stop();
+        await waitFor(() => third.state.stopped >= 1 && scState3.unwatched === 1 && scState3.viewers.size === 0 && scState3.closeListeners.length === 0);
+        await assert.rejects(() => winReader3.read());
+        await assert.rejects(() => scReader3.read());
+      } finally {
+        fakeScreencasts.delete(third.id);
+        await tokens.setLiveView('svc-a', false);
+        await fetch(`${base}/v1/sessions/${third.id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokenA}` } });
+      }
+    });
+
+    it('defaults liveView to false, supports opt-in create and toggle, and loads legacy tokens', async () => {
+      const dir = join(run.path, 'legacy-tokens');
+      await mkdir(dir, { recursive: true });
+      const store = new TokenStore(dir);
+      await store.load();
+      await store.create('legacy');
+      await store.create('viewer', undefined, { liveView: true });
+      assert.equal(store.canViewLive('legacy'), false);
+      assert.equal(store.canViewLive('viewer'), true);
+
+      await store.setLiveView('legacy', true);
+      assert.equal(store.canViewLive('legacy'), true);
+      await store.setLiveView('legacy', false);
+      assert.equal(store.canViewLive('legacy'), false);
+
+      const sha256 = hashToken('bctl_old').toString('hex');
+      await writeFile(join(dir, 'tokens.json'), JSON.stringify({
+        version: 1,
+        clients: [{ name: 'old-client', sha256, createdAt: '2026-01-01T00:00:00.000Z' }],
+      }));
+      const reloaded = new TokenStore(dir);
+      await reloaded.load();
+      assert.equal(reloaded.has('old-client'), true);
+      assert.equal(reloaded.canViewLive('old-client'), false);
+    });
   });
 });

@@ -226,6 +226,49 @@ describe('admin CLI and token store', () => {
     assert.match(lines.err.at(-1)!, /no session s-123456789012/);
   });
 
+  it('creates opt-in --live-view tokens, toggles live-view access, and closes live views on deny/revoke', async () => {
+    const { lines, output } = capture();
+    assert.equal(await main(['admin', 'tokens', 'create', 'agent-live-bad', '--bogus'], environment, output), 2);
+    assert.equal(await main(['admin', 'tokens', 'create', 'agent-live', '--live-view'], environment, output), 0);
+    assert.match(lines.out.at(-1)!, /^bctl_/);
+
+    const persisted = new TokenStore(server.config.stateDirectory);
+    await persisted.load();
+    assert.equal(persisted.canViewLive('agent-live'), true);
+
+    assert.equal(await main(['admin', 'tokens', 'live-view', 'agent-a', 'invalid'], environment, output), 2);
+    assert.equal(await main(['admin', 'tokens', 'live-view', 'missing', 'allow'], environment, output), 1);
+    assert.equal(await main(['admin', 'tokens', 'live-view', 'agent-a', 'allow'], environment, output), 0);
+    assert.equal(lines.out.at(-1), 'agent-a: live view allowed');
+    await persisted.load();
+    assert.equal(persisted.canViewLive('agent-a'), true);
+
+    const closedLiveViews: Array<{ client: string; reason: string | undefined }> = [];
+    const origCloseLiveView = server.api.closeClientLiveView.bind(server.api);
+    server.api.closeClientLiveView = (client, reason) => {
+      closedLiveViews.push({ client, reason });
+      return origCloseLiveView(client, reason);
+    };
+    try {
+      assert.equal(await main(['admin', 'tokens', 'live-view', 'agent-a', 'deny'], environment, output), 0);
+      assert.equal(lines.out.at(-1), 'agent-a: live view denied');
+      await persisted.load();
+      assert.equal(persisted.canViewLive('agent-a'), false);
+      assert.deepEqual(closedLiveViews, [{ client: 'agent-a', reason: 'revoked' }]);
+
+      assert.equal(await main(['admin', 'tokens', 'revoke', 'agent-live'], environment, output), 0);
+      assert.deepEqual(closedLiveViews, [
+        { client: 'agent-a', reason: 'revoked' },
+        { client: 'agent-live', reason: 'revoked' },
+      ]);
+    } finally {
+      server.api.closeClientLiveView = origCloseLiveView;
+    }
+
+    const records = (await server.audit.read()).filter((r) => r.action === 'token.live_view' && r.subject === 'agent-a');
+    assert.deepEqual(records.map((r) => r.detail?.allowed), [true, false]);
+  });
+
   it('reports a server that is not running', async () => {
     const { lines, output } = capture();
     assert.equal(await main(['admin', 'tokens', 'list'], adminEnvironment(join(run.path, 'elsewhere')), output), 1);
