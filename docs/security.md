@@ -37,6 +37,14 @@ sessions and revokes their capability URLs at once. During an active operator
 takeover, the relay refuses `/json/version` and WebSocket upgrades on leased
 capabilities with `409` and rejects commands on open CDP sockets without
 forwarding them to the browser.
+Clients explicitly granted `liveView` access via
+`browserctl admin tokens create <name> --live-view` or
+`browserctl admin tokens live-view <name> allow` can stream read-only live
+views of their own ready sessions at `/v1/sessions/:id/live/window` and
+`/v1/sessions/:id/live/screencast`; missing or invalid tokens answer `401`,
+tokens without `liveView` answer `403`, other clients' or unknown sessions
+answer `404`, and denying `live-view` or revoking the token closes active
+streams at once.
 The relay answers 404 for a wrong or revoked capability, and the dashboard
 checks its own session cookie and Origin before any state change or live
 view.

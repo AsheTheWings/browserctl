@@ -65,9 +65,10 @@ qualification commands.
 Each program that uses Browserctl is a named client with its own token. With the server running, as the server's user:
 
 ```sh
-node bin/browserctl.ts admin tokens create <name>   # prints the token once
+node bin/browserctl.ts admin tokens create <name> [--live-view]   # prints the token once
 node bin/browserctl.ts admin tokens list            # names and creation times
 node bin/browserctl.ts admin tokens revoke <name>   # the token stops working at once
+node bin/browserctl.ts admin tokens live-view <name> allow|deny   # toggle read-only live-view streaming
 ```
 
 The server stores only each token's SHA-256 hash. The admin command reaches

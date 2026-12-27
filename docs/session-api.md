@@ -28,6 +28,19 @@ node bin/browserctl.ts admin tokens skip-recording <name> deny
 Denying `skip-recording` closes any active unrecorded API sessions owned by
 that client at once.
 
+Read-only client live-view streaming is separately gated by `liveView` access
+(off by default). Enable it when issuing a token or toggle it afterwards:
+
+```sh
+node bin/browserctl.ts admin tokens create <name> --live-view
+node bin/browserctl.ts admin tokens live-view <name> allow
+node bin/browserctl.ts admin tokens live-view <name> deny
+```
+
+Denying `live-view` or revoking the token closes active client live-view
+streams for that client at once. Live-view endpoints require `liveView` access
+and do not require `cdp` access.
+
 ## Endpoints
 
 | Method and path | Behavior |
@@ -36,9 +49,18 @@ that client at once.
 | `GET /v1/sessions` | Lists live API-leased sessions owned by the authenticated client. |
 | `GET /v1/sessions/:id` | Inspects one live API-leased session owned by the authenticated client and refreshes its idle activity timestamp. |
 | `DELETE /v1/sessions/:id` | Closes one API-leased session owned by the authenticated client, closing open CDP WebSockets and revoking its capability URL. |
+| `GET /v1/sessions/:id/live/window` | Streams fragmented H.264 MP4 (`video/mp4`, `cache-control: no-store`) for a window-backed session owned by the authenticated client. |
+| `GET /v1/sessions/:id/live/screencast` | Streams multipart MJPEG (`multipart/x-mixed-replace; boundary=browserctl-frame`, `cache-control: no-store`) for a screencast-backed session owned by the authenticated client. Accepts optional `?stream=focused\|grid` (default `focused`). |
 
-Unknown session IDs, non-API sessions, and sessions owned by another client all
-answer `404`.
+Session metadata returned by `/v1/sessions` and MCP `session_open` /
+`session_status` includes `view` (`"window"`, `"screencast"`, or `"none"`),
+`provider`, `source`, and `takeover`.
+
+Unknown session IDs, non-ready sessions, and sessions owned by another client
+all answer `404` (non-API sessions also answer `404` on `/v1/sessions/:id` and
+`DELETE /v1/sessions/:id`). Live-view endpoints answer `409` when the session
+does not support the requested view mode, and `400` for an invalid session ID
+or `?stream=` value.
 
 ### Opening a session
 

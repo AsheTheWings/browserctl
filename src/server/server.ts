@@ -181,6 +181,7 @@ export class BrowserctlServer {
       sessions: this.sessions,
       profiles: this.profiles,
       providers: this.providers,
+      screencasts: this.screencasts,
       audit: this.audit,
       publicBaseUrl: config.publicBaseUrl,
     });
@@ -237,6 +238,7 @@ export class BrowserctlServer {
     await this.dashboardAuth.load();
     await this.mcpOAuth?.load();
     this.tokens.onRevoked((client) => {
+      this.api.closeClientLiveView(client, 'revoked');
       void this.mcp.closeClient(client);
       void this.sessions.closeClient(client, 'revoked');
     });
@@ -272,8 +274,12 @@ export class BrowserctlServer {
     };
     this.admin.handle('tokens.create', async (args) => {
       const client = name(args);
-      const token = await this.tokens.create(client);
-      await this.audit.record(ADMIN_CLIENT, 'token.create', client);
+      if (args.liveView !== undefined && typeof args.liveView !== 'boolean') {
+        throw new BrowserctlError('invalid_request', 'liveView must be true or false');
+      }
+      const liveView = args.liveView === true;
+      const token = await this.tokens.create(client, undefined, { liveView });
+      await this.audit.record(ADMIN_CLIENT, 'token.create', client, ...(liveView ? [{ liveView: true }] : []));
       return { name: client, token };
     });
     this.admin.handle('tokens.list', async () => this.tokens.list());
@@ -320,6 +326,14 @@ export class BrowserctlServer {
       await this.tokens.setSkipRecording(client, args.allowed);
       if (!args.allowed) await this.api.closeClientUnrecorded(client);
       await this.audit.record(ADMIN_CLIENT, 'token.skip_recording', client, { allowed: args.allowed });
+      return { name: client, allowed: args.allowed };
+    });
+    this.admin.handle('tokens.live_view', async (args) => {
+      const client = name(args);
+      if (typeof args.allowed !== 'boolean') throw new BrowserctlError('invalid_request', 'allowed must be true or false');
+      await this.tokens.setLiveView(client, args.allowed);
+      if (!args.allowed) this.api.closeClientLiveView(client, 'revoked');
+      await this.audit.record(ADMIN_CLIENT, 'token.live_view', client, { allowed: args.allowed });
       return { name: client, allowed: args.allowed };
     });
     this.admin.handle('tokens.revoke', async (args) => {
@@ -390,6 +404,7 @@ export class BrowserctlServer {
 
   async stop(): Promise<void> {
     this.checks.stop();
+    this.api.stop();
     await this.dashboard.stop();
     this.providers.stop();
     await this.mcp.stop();

@@ -12,7 +12,7 @@ import { inSpan, instrument } from './telemetry/signals.ts';
 
 const USAGE = `usage:
   browserctl serve
-  browserctl admin tokens create <name>
+  browserctl admin tokens create <name> [--live-view]
   browserctl admin tokens list
   browserctl admin tokens revoke <name>
   browserctl admin tokens notes <name> allow|deny
@@ -21,6 +21,7 @@ const USAGE = `usage:
   browserctl admin tokens stateless <name> allow|deny
   browserctl admin tokens cdp <name> allow|deny
   browserctl admin tokens skip-recording <name> allow|deny
+  browserctl admin tokens live-view <name> allow|deny
   browserctl admin profiles move <name> <provider>
   browserctl admin sessions list
   browserctl admin sessions close <id> [--force]
@@ -85,8 +86,9 @@ type AdminCommand = { key: string; args: Record<string, unknown>; print: (result
 
 function parseAdmin(argv: string[]): AdminCommand | undefined {
   const [group, action, name, ...extra] = argv;
-  if (group === 'tokens' && action === 'create' && name && extra.length === 0) {
-    return { key: 'tokens.create', args: { name }, print: (result, output) => output.out((result as { token: string }).token) };
+  if (group === 'tokens' && action === 'create' && name && (extra.length === 0 || (extra.length === 1 && extra[0] === '--live-view'))) {
+    const liveView = extra[0] === '--live-view';
+    return { key: 'tokens.create', args: { name, ...(liveView && { liveView: true }) }, print: (result, output) => output.out((result as { token: string }).token) };
   }
   if (group === 'tokens' && action === 'list' && name === undefined) {
     return {
@@ -117,6 +119,9 @@ function parseAdmin(argv: string[]): AdminCommand | undefined {
   }
   if (group === 'tokens' && action === 'skip-recording' && name && extra.length === 1 && (extra[0] === 'allow' || extra[0] === 'deny')) {
     return { key: 'tokens.skip_recording', args: { name, allowed: extra[0] === 'allow' }, print: (_result, output) => output.out(`${name}: skip recording ${extra[0] === 'allow' ? 'allowed' : 'denied'}`) };
+  }
+  if (group === 'tokens' && action === 'live-view' && name && extra.length === 1 && (extra[0] === 'allow' || extra[0] === 'deny')) {
+    return { key: 'tokens.live_view', args: { name, allowed: extra[0] === 'allow' }, print: (_result, output) => output.out(`${name}: live view ${extra[0] === 'allow' ? 'allowed' : 'denied'}`) };
   }
   if (group === 'profiles' && action === 'move' && name && extra.length === 1 && extra[0]) {
     return {

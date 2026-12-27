@@ -15,6 +15,7 @@ export interface ClientRecord {
   stateless?: true;
   cdp?: true;
   skipRecording?: true;
+  liveView?: true;
 }
 
 interface TokenFile {
@@ -56,7 +57,8 @@ export class TokenStore {
       (client.loopback === undefined || client.loopback === true) &&
       (client.stateless === undefined || client.stateless === true) &&
       (client.cdp === undefined || client.cdp === true) &&
-      (client.skipRecording === undefined || client.skipRecording === true);
+      (client.skipRecording === undefined || client.skipRecording === true) &&
+      (client.liveView === undefined || client.liveView === true);
     const nameable = (client: ClientRecord) => CLIENT_NAME.test(client.name) && !RESERVED_NAMES.has(client.name);
     if (
       !Array.isArray(clients) ||
@@ -69,13 +71,19 @@ export class TokenStore {
   }
 
   /** Create a client and return its token; the token is never stored or shown again. */
-  create(name: string, now = new Date()): Promise<string> {
+  create(name: string, now = new Date(), options: { liveView?: boolean } = {}): Promise<string> {
     return this.#serializer.run(async () => {
       if (!CLIENT_NAME.test(name)) throw new BrowserctlError('invalid_request', 'a client name is lower-case letters, digits, and hyphens');
       if (RESERVED_NAMES.has(name)) throw new BrowserctlError('invalid_request', `${name} is reserved for browserctl's own audit records`);
       if (this.#clients.some((client) => client.name === name)) throw new BrowserctlError('conflict', `client ${name} exists`);
       const token = TOKEN_PREFIX + randomBytes(32).toString('base64url');
-      const clients = [...this.#clients, { name, sha256: hashToken(token).toString('hex'), createdAt: now.toISOString() }];
+      const record: ClientRecord = {
+        name,
+        sha256: hashToken(token).toString('hex'),
+        createdAt: now.toISOString(),
+        ...(options.liveView && { liveView: true as const }),
+      };
+      const clients = [...this.#clients, record];
       await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
       this.#clients = clients;
       return token;
@@ -186,6 +194,23 @@ export class TokenStore {
         if (client.name !== name) return client;
         const { skipRecording: _skipRecording, ...identity } = client;
         return { ...identity, ...(allowed && { skipRecording: true as const }) };
+      });
+      await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
+      this.#clients = clients;
+    });
+  }
+
+  canViewLive(name: string): boolean {
+    return this.#clients.some((client) => client.name === name && client.liveView === true);
+  }
+
+  setLiveView(name: string, allowed: boolean): Promise<void> {
+    return this.#serializer.run(async () => {
+      if (!this.has(name)) throw new BrowserctlError('not_found', `no client ${name}`);
+      const clients = this.#clients.map((client) => {
+        if (client.name !== name) return client;
+        const { liveView: _liveView, ...identity } = client;
+        return { ...identity, ...(allowed && { liveView: true as const }) };
       });
       await writeJson(this.#path, { version: 1, clients } satisfies TokenFile);
       this.#clients = clients;

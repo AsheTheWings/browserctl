@@ -17,7 +17,7 @@ import type { Providers } from '../providers/external.ts';
 import { MANAGED_PROVIDER, SOURCE_TYPES } from '../providers/sources.ts';
 import type { RecordingStore } from '../recordings/store.ts';
 import { notFound, readBody, refuseUpgrade, sendError, sendJson, type HttpRouter } from '../server/http.ts';
-import { isPrivateProviderSession, sessionProvider, type Session, type SessionManager } from '../sessions/manager.ts';
+import { sessionProvider, type Session, type SessionManager } from '../sessions/manager.ts';
 import { isDisplayBrowser, isTakeoverBrowser, isWindowBrowser } from '../browser/display.ts';
 import type { ServiceChecks } from '../tasks/checks.ts';
 import type { RunLog } from '../tasks/runs.ts';
@@ -26,6 +26,7 @@ import { emitEvent, inSpan } from '../telemetry/signals.ts';
 import { COOKIE, type DashboardAuth, SESSION_SECONDS, cookieValue, dashboardActor, sameOrigin } from './auth.ts';
 import type { PasswordSignIn } from './password.ts';
 import { CALLBACK_PATH, type GithubSignIn, STATE_COOKIE, STATE_SECONDS } from './github.ts';
+import { sessionView, streamWindowVideo, type LiveStreamHandle } from './live.ts';
 import { socketViewer, type Screencast, type Screencasts, type Stream } from './screencast.ts';
 import { bridgeRemoteVnc, bridgeVnc } from './vnc.ts';
 
@@ -82,7 +83,6 @@ export interface DashboardOptions {
 
 const VIDEO = /^\/api\/recordings\/(s-[A-Za-z0-9_-]{12})\/video$/;
 const WINDOW_VIDEO = /^\/api\/sessions\/(s-[A-Za-z0-9_-]{12})\/window$/;
-type WindowCloseReason = 'session_closed' | 'client_closed' | 'sign_out' | 'expired' | 'failed' | 'shutdown';
 
 export class Dashboard {
   readonly #options: DashboardOptions;
@@ -90,7 +90,7 @@ export class Dashboard {
   /** Open WebSockets by session hash. */
   readonly #sessionSockets = new Map<string, Set<WebSocket>>();
   readonly #takeoverSockets = new Map<string, Set<() => void>>();
-  readonly #windowStreams = new Set<{ browser: string; credential: string; close: (reason: WindowCloseReason, clean?: boolean) => void }>();
+  readonly #windowStreams = new Set<LiveStreamHandle>();
   readonly #openingSignIns = new Map<string, Promise<Session>>();
 
   constructor(options: DashboardOptions) {
@@ -165,7 +165,7 @@ export class Dashboard {
       }
       for (const socket of this.#sessionSockets.get(session.sha256) ?? []) socket.close(1008, 'signed out');
       for (const stream of this.#windowStreams) {
-        if (stream.credential === session.sha256) stream.close('sign_out');
+        if (stream.owner === session.sha256) stream.close('sign_out');
       }
       await this.#options.audit.record(client, 'dashboard.logout');
       response.writeHead(204, {
@@ -193,60 +193,21 @@ export class Dashboard {
   #windowVideo(id: string, credential: { sha256: string; expiresAt: number }, response: ServerResponse): void {
     const session = this.#options.sessions.get(id);
     if (session?.state !== 'ready' || !isWindowBrowser(session.browser)) return notFound(response);
-    const capture = session.browser.captureWindow();
-    let closeReason: WindowCloseReason | undefined;
-    let closing = false;
-    let destroyTimer: NodeJS.Timeout | undefined;
-    const close = (reason: WindowCloseReason, clean = false) => {
-      closeReason ??= reason;
-      if (closing) return;
-      closing = true;
-      capture.stream.unpipe(response);
-      capture.stop();
-      if (response.destroyed) return;
-      if (clean && !response.writableEnded) {
-        response.end();
-        destroyTimer = setTimeout(() => {
-          if (!response.destroyed) response.destroy();
-        }, 1_000).unref();
-        return;
-      }
-      response.destroy();
-    };
-    const stream = { browser: session.id, credential: credential.sha256, close };
-    this.#windowStreams.add(stream);
-    const onSessionClosing = async () => {
-      close('session_closed', true);
-    };
-    session.closers.push(onSessionClosing);
-    const expiry = setTimeout(() => close('expired'), Math.max(0, credential.expiresAt - Date.now())).unref();
-    response.once('close', () => {
-      this.#windowStreams.delete(stream);
-      const index = session.closers.indexOf(onSessionClosing);
-      if (index >= 0) session.closers.splice(index, 1);
-      clearTimeout(expiry);
-      clearTimeout(destroyTimer);
-      capture.stream.unpipe(response);
-      capture.stop();
-      emitEvent('browserctl.dashboard.window.closed', {
-        'browserctl.session.id': id,
-        'browserctl.window.close_reason': closeReason ?? 'client_closed',
-      }, 'info');
-    });
-    const ended = () => {
-      if (closing || response.destroyed) return;
-      if (session.state === 'ready') {
+    streamWindowVideo(session, response, {
+      owner: credential.sha256,
+      expiresAt: credential.expiresAt,
+      headers: SECURITY_HEADERS,
+      streams: this.#windowStreams,
+      onClose: (reason) => {
+        emitEvent('browserctl.dashboard.window.closed', {
+          'browserctl.session.id': id,
+          'browserctl.window.close_reason': reason,
+        }, 'info');
+      },
+      onError: () => {
         emitEvent('browserctl.dashboard.window.failed', { 'browserctl.session.id': id, 'error.type': 'internal' });
-        close('failed');
-      } else {
-        close('session_closed', true);
-      }
-    };
-    capture.onError(ended);
-    capture.stream.once('error', ended);
-    capture.stream.once('end', ended);
-    response.writeHead(200, { ...SECURITY_HEADERS, 'content-type': 'video/mp4', 'cross-origin-resource-policy': 'same-origin' });
-    capture.stream.pipe(response, { end: false });
+      },
+    });
   }
 
   async #static(response: ServerResponse, requested: string, root: URL, allowed?: RegExp, headers = SECURITY_HEADERS): Promise<void> {
@@ -582,8 +543,7 @@ export class Dashboard {
           client: session.client,
           createdAt: new Date(session.createdAt).toISOString(),
           state: session.state,
-          view: session.purpose === 'sign_in' ? 'vnc' : isWindowBrowser(session.browser) ? 'window'
-            : session.registration && !isPrivateProviderSession(session) ? 'screencast' : 'none',
+          view: sessionView(session),
           canTakeover: session.purpose === 'agent' && isTakeoverBrowser(session.browser),
           takeover: Boolean(session.takeover),
         };

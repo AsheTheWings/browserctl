@@ -17,6 +17,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import type { AuditLog } from '../audit.ts';
 import { bearerToken, type TokenStore } from '../auth/tokens.ts';
+import { clientSessionView } from '../dashboard/live.ts';
 import { BrowserctlError, publicMessage } from '../errors.ts';
 import { MAX_PROFILE_NOTE_LENGTH } from '../profiles/note-limits.ts';
 import { profileProvider, type ProfileNote, type ProfileStore } from '../profiles/store.ts';
@@ -1027,6 +1028,7 @@ export class McpEndpoint {
       ...(session.source.kind === 'provider' && session.source.browserSource?.type === 'profile' && { profile: session.source.browserSource.name }),
       provider,
       created_at: new Date(session.createdAt).toISOString(),
+      view: clientSessionView(session),
       takeover: Boolean(session.takeover),
       ...(provider === MANAGED_PROVIDER && { dashboard_url: `${base}/dashboard/` }),
       ...(session.loopbackProxy && session.loopbackProxy.list().length > 0 && { loopback_allowed: session.loopbackProxy.list() }),

@@ -7,6 +7,8 @@ import { SpanStatusCode, type Span } from '@opentelemetry/api';
 import type { AuditLog } from '../audit.ts';
 import { bearerToken, type TokenStore } from '../auth/tokens.ts';
 import { matchesPublicOrigin, RELAY_HOST, type Registration } from '../browser/relay.ts';
+import { clientSessionView, streamScreencastMjpeg, streamWindowVideo, type LiveStreamHandle, type WindowCloseReason } from '../dashboard/live.ts';
+import type { Screencasts } from '../dashboard/screencast.ts';
 import { BrowserctlError, errorClassOf } from '../errors.ts';
 import type { ProfileStore } from '../profiles/store.ts';
 import type { Providers } from '../providers/external.ts';
@@ -19,7 +21,7 @@ import { inSpan } from '../telemetry/signals.ts';
 const PREFIX = '/v1/sessions';
 const MAX_BODY_BYTES = 16 * 1024;
 
-type ApiOperation = 'sessions.list' | 'sessions.create' | 'sessions.get' | 'sessions.delete' | 'unknown';
+type ApiOperation = 'sessions.list' | 'sessions.create' | 'sessions.get' | 'sessions.delete' | 'sessions.live_window' | 'sessions.live_screencast' | 'unknown';
 
 interface ApiSession {
   session: Session;
@@ -31,6 +33,7 @@ export interface SessionApiOptions {
   sessions: SessionManager;
   profiles: ProfileStore;
   providers: Providers;
+  screencasts: Screencasts;
   audit: AuditLog;
   publicBaseUrl: string;
 }
@@ -39,11 +42,15 @@ export class SessionApiEndpoint {
   readonly #options: SessionApiOptions;
   readonly #publicOrigin: URL;
   readonly #sessions = new Map<string, ApiSession>();
+  readonly #liveStreams = new Set<LiveStreamHandle>();
 
   constructor(options: SessionApiOptions) {
     this.#options = options;
     this.#publicOrigin = new URL(options.publicBaseUrl);
     options.sessions.onClose((session) => {
+      for (const stream of this.#liveStreams) {
+        if (stream.browser === session.id) stream.close('session_closed', true);
+      }
       const entry = this.#sessions.get(session.id);
       if (!entry) return;
       this.#sessions.delete(session.id);
@@ -67,7 +74,18 @@ export class SessionApiEndpoint {
     await Promise.all(owned.map((entry) => this.#options.sessions.close(entry.session, reason)));
   }
 
-  #route(method: string | undefined, pathname: string): { operation: ApiOperation; id?: string; allow?: string } {
+  /** Close every active live-view stream opened by a client, such as when live-view access is denied or revoked. */
+  closeClientLiveView(client: string, reason: WindowCloseReason = 'revoked'): void {
+    for (const stream of [...this.#liveStreams]) {
+      if (stream.owner === client) stream.close(reason);
+    }
+  }
+
+  stop(): void {
+    for (const stream of [...this.#liveStreams]) stream.close('shutdown');
+  }
+
+  #route(method: string | undefined, pathname: string): { operation: ApiOperation; id?: string; allow?: string; live?: boolean } {
     if (pathname === PREFIX) {
       if (method === 'GET') return { operation: 'sessions.list' };
       if (method === 'POST') return { operation: 'sessions.create' };
@@ -75,7 +93,14 @@ export class SessionApiEndpoint {
     }
     if (pathname.startsWith(`${PREFIX}/`)) {
       const rest = pathname.slice(PREFIX.length + 1);
-      if (!rest || rest.includes('/')) return { operation: 'unknown' };
+      const parts = rest.split('/');
+      if (!rest) return { operation: 'unknown' };
+      if (parts.length === 3 && parts[1] === 'live' && (parts[2] === 'window' || parts[2] === 'screencast')) {
+        const id = parts[0]!;
+        if (method === 'GET') return { operation: parts[2] === 'window' ? 'sessions.live_window' : 'sessions.live_screencast', id, live: true };
+        return { operation: 'unknown', id, allow: 'GET', live: true };
+      }
+      if (parts.length !== 1) return { operation: 'unknown' };
       if (method === 'GET') return { operation: 'sessions.get', id: rest };
       if (method === 'DELETE') return { operation: 'sessions.delete', id: rest };
       return { operation: 'unknown', id: rest, allow: 'GET, DELETE' };
@@ -119,6 +144,7 @@ export class SessionApiEndpoint {
       created_at: new Date(session.createdAt).toISOString(),
       last_activity: new Date(session.lastActivity).toISOString(),
       idle_seconds: Math.max(0, Math.floor((Date.now() - session.lastActivity) / 1000)),
+      view: clientSessionView(session),
       takeover: Boolean(session.takeover),
       ...(provider === MANAGED_PROVIDER && { dashboard_url: `${publicBase}/dashboard/` }),
       ...(session.loopbackProxy && session.loopbackProxy.list().length > 0 && { loopback_allowed: session.loopbackProxy.list() }),
@@ -135,7 +161,11 @@ export class SessionApiEndpoint {
       if (!client) {
         return this.#fail(response, span, 401, 'unauthorized', 'a valid client token is required', { 'www-authenticate': 'Bearer realm="browserctl"' });
       }
-      if (!this.#options.tokens.canAccessCdp(client)) {
+      if (matched.live) {
+        if (!this.#options.tokens.canViewLive(client)) {
+          return this.#fail(response, span, 403, 'unauthorized', 'this client cannot access live session views');
+        }
+      } else if (!this.#options.tokens.canAccessCdp(client)) {
         return this.#fail(response, span, 403, 'unauthorized', 'this client cannot access the session CDP API');
       }
       if (matched.operation === 'unknown') {
@@ -158,6 +188,10 @@ export class SessionApiEndpoint {
             return this.#get(client, matched.id!, request, response, span);
           case 'sessions.delete':
             return await this.#delete(client, matched.id!, response, span);
+          case 'sessions.live_window':
+            return this.#liveWindow(client, matched.id!, response, span);
+          case 'sessions.live_screencast':
+            return this.#liveScreencast(client, matched.id!, url, response, span);
         }
       } catch (error) {
         const errorClass = errorClassOf(error);
@@ -307,5 +341,53 @@ export class SessionApiEndpoint {
     span.setAttribute('browserctl.session.id', entry.session.id);
     await this.#options.sessions.close(entry.session, 'closed');
     this.#respond(response, span, 200, { closed: entry.session.id });
+  }
+
+  #ownedLiveSession(client: string, id: string): Session {
+    if (!SESSION_ID_PATTERN.test(id)) {
+      throw new BrowserctlError('invalid_request', 'a valid session id is required');
+    }
+    const session = this.#options.sessions.get(id);
+    if (!session || session.client !== client || session.state !== 'ready') {
+      throw new BrowserctlError('not_found', `no session ${id}`);
+    }
+    return session;
+  }
+
+  #liveWindow(client: string, id: string, response: ServerResponse, span: Span): void {
+    const session = this.#ownedLiveSession(client, id);
+    span.setAttribute('browserctl.session.id', session.id);
+    const started = streamWindowVideo(session, response, {
+      owner: client,
+      streams: this.#liveStreams,
+    });
+    if (!started) {
+      throw new BrowserctlError('conflict', 'this session does not support window video');
+    }
+    span.setAttribute('http.response.status_code', 200);
+  }
+
+  #liveScreencast(client: string, id: string, url: URL, response: ServerResponse, span: Span): void {
+    const rawStream = url.searchParams.get('stream');
+    if (rawStream !== null && rawStream !== 'focused' && rawStream !== 'grid') {
+      throw new BrowserctlError('invalid_request', 'stream must be focused or grid');
+    }
+    const stream = rawStream === 'grid' ? 'grid' : 'focused';
+    const session = this.#ownedLiveSession(client, id);
+    span.setAttribute('browserctl.session.id', session.id);
+    const screencast = this.#options.screencasts.forSession(session);
+    if (!screencast || screencast.closed) {
+      throw new BrowserctlError('conflict', 'this session does not support screencast live view');
+    }
+    const started = streamScreencastMjpeg(screencast, response, {
+      browser: session.id,
+      owner: client,
+      stream,
+      streams: this.#liveStreams,
+    });
+    if (!started) {
+      throw new BrowserctlError('conflict', 'this session does not support screencast live view');
+    }
+    span.setAttribute('http.response.status_code', 200);
   }
 }
