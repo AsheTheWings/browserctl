@@ -28,7 +28,7 @@ export type Source =
 export type Purpose = 'agent' | 'check' | 'sign_in' | 'provider_lease';
 export type CloseReason = 'closed' | 'idle' | 'lifetime' | 'shutdown' | 'revoked' | 'browser_exited' | 'lease_lost' | 'failed';
 export type SourceLabel = 'profile' | 'ephemeral' | 'provider' | 'sign_in' | 'check';
-export type TakeoverEndReason = 'released' | 'sign_out' | 'session_closed';
+export type TakeoverEndReason = 'released' | 'sign_out' | 'session_closed' | 'disconnected';
 
 export interface SessionTakeover {
   by: string;

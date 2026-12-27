@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
+import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { PassThrough } from 'node:stream';
@@ -15,6 +16,7 @@ import { ProfileStore } from '../../src/profiles/store.ts';
 import { Providers } from '../../src/providers/external.ts';
 import { HttpRouter } from '../../src/server/http.ts';
 import type { CloseReason, Session, SessionManager, Source } from '../../src/sessions/manager.ts';
+import type { TakeoverEndReason } from '../../src/sessions/manager.ts';
 import { fakeBrowser, type FakeBrowser } from '../support/fake-cdp.ts';
 import { runDirectory } from '../support/server.ts';
 import { assertCataloged, memoryTelemetry, type MemoryTelemetry } from '../support/telemetry.ts';
@@ -951,6 +953,365 @@ describe('session CDP HTTP API (/v1/sessions)', () => {
       await reloaded.load();
       assert.equal(reloaded.has('old-client'), true);
       assert.equal(reloaded.canViewLive('old-client'), false);
+    });
+  });
+
+  describe('client takeover endpoints (/v1/sessions/:id/takeover* and /live/vnc)', () => {
+    let tRun: Awaited<ReturnType<typeof runDirectory>>;
+    let tRouter: HttpRouter;
+    let tBase: string;
+    let tWsBase: string;
+    let tTokens: TokenStore;
+    let tApi: SessionApiEndpoint;
+    let tSessions: Map<string, Session>;
+    let tHeld: Set<Session>;
+    let tEndListeners: Array<(session: Session, reason: TakeoverEndReason) => void>;
+    let tEndReasons: Array<{ sessionId: string; actor: string; reason: TakeoverEndReason }>;
+    let vncServer: NetServer;
+    let vncSocketPath: string;
+    let tokOwner: string;
+    let tokTakeoverOnly: string;
+    let tokNoTakeover: string;
+    let tokOther: string;
+
+    before(async () => {
+      tRun = await runDirectory();
+      await mkdir(join(tRun.path, 'state'), { recursive: true });
+      vncSocketPath = join(tRun.path, 'vnc.sock');
+      vncServer = createNetServer((sock) => {
+        sock.on('data', (chunk) => sock.write(chunk));
+      });
+      await new Promise<void>((resolve) => vncServer.listen(vncSocketPath, resolve));
+
+      tTokens = new TokenStore(join(tRun.path, 'state'));
+      await tTokens.load();
+      tokOwner = await tTokens.create('tk-owner');
+      await tTokens.setCdp('tk-owner', true);
+      await tTokens.setTakeover('tk-owner', true);
+      tokTakeoverOnly = await tTokens.create('tk-only');
+      await tTokens.setTakeover('tk-only', true);
+      tokNoTakeover = await tTokens.create('tk-no');
+      await tTokens.setCdp('tk-no', true);
+      tokOther = await tTokens.create('tk-other');
+      await tTokens.setCdp('tk-other', true);
+      await tTokens.setTakeover('tk-other', true);
+
+      const tAudit = new AuditLog(join(tRun.path, 'state'));
+      const tProfiles = new ProfileStore(join(tRun.path, 'state'));
+      const tProviders = new Providers([], { onLeaseLost: () => undefined });
+      const tRelay = new Relay('http://127.0.0.1:8790');
+      tSessions = new Map();
+      tHeld = new Set();
+      tEndListeners = [];
+      tEndReasons = [];
+      const closeListeners: Array<(session: Session, reason: CloseReason) => void> = [];
+
+      const closeSession = async (session: Session, reason: CloseReason) => {
+        if (session.state === 'closed') return;
+        session.state = 'closed';
+        session.registration?.revoke();
+        if (session.takeover) {
+          await manager.releaseTakeover(session, session.takeover.by, 'session_closed');
+        }
+        tSessions.delete(session.id);
+        for (const listener of closeListeners) listener(session, reason);
+      };
+
+      const manager = {
+        onOpen: () => undefined,
+        offOpen: () => undefined,
+        onClose: (listener: (session: Session, reason: CloseReason) => void) => {
+          closeListeners.push(listener);
+        },
+        onTakeoverEnd: (listener: (session: Session, reason: TakeoverEndReason) => void) => {
+          tEndListeners.push(listener);
+        },
+        list: () => [...tSessions.values()],
+        get: (id: string) => tSessions.get(id),
+        touch: (session: Session) => {
+          session.lastActivity = Date.now();
+        },
+        open: async (client: string, source: Source) => {
+          const id = `s-${randomBytes(9).toString('base64url')}`;
+          const browser = fakeBrowser();
+          const session: Session = {
+            id,
+            client,
+            purpose: 'agent',
+            source,
+            record: true,
+            createdAt: Date.now(),
+            lastActivity: Date.now(),
+            state: 'ready',
+            users: { index: 0, browserUid: 1000, sessionUid: 1001, gid: 1000 },
+            workspace: { root: tRun.path, profile: tRun.path, browserHome: tRun.path, browserTemp: tRun.path, sessionHome: tRun.path, files: tRun.path, uploads: tRun.path, downloads: tRun.path },
+            revision: undefined,
+            browser: {
+              cdp: browser.cdp,
+              pid: 123,
+              exit: async () => true,
+              stop: async () => browser.close(),
+              startVnc: async () => vncSocketPath,
+              stopVnc: async () => undefined,
+            } as Session['browser'],
+            registration: undefined,
+            closers: [],
+            closed: Promise.resolve(),
+          };
+          session.registration = tRelay.register(new ManagedTarget(browser.cdp), () => {
+            session.lastActivity = Date.now();
+          });
+          tSessions.set(id, session);
+          return session;
+        },
+        startTakeover: async (session: Session, actor: string, credential: string) => {
+          if (tHeld.has(session)) throw new BrowserctlError('conflict', 'a task run drives this session');
+          session.takeover = { by: actor, credential, startedAt: Date.now(), vncSocket: vncSocketPath };
+          return session.takeover;
+        },
+        releaseTakeover: async (session: Session, actor: string, reason: TakeoverEndReason) => {
+          const active = session.takeover;
+          session.takeover = undefined;
+          if (!active) return false;
+          tEndReasons.push({ sessionId: session.id, actor, reason });
+          for (const listener of tEndListeners) listener(session, reason);
+          return true;
+        },
+        close: closeSession,
+        closeClient: async (client: string, reason: CloseReason) => {
+          await Promise.all([...tSessions.values()].filter((s) => s.client === client).map((s) => closeSession(s, reason)));
+        },
+      } as unknown as SessionManager;
+
+      tRouter = new HttpRouter();
+      tApi = new SessionApiEndpoint({
+        tokens: tTokens,
+        sessions: manager,
+        profiles: tProfiles,
+        providers: tProviders,
+        screencasts: { forSession: () => undefined } as unknown as Screencasts,
+        audit: tAudit,
+        publicBaseUrl: 'http://127.0.0.1:8790',
+        takeoverDisconnectGraceMs: 60,
+      });
+      tRelay.mount(tRouter);
+      tApi.mount(tRouter);
+      const tPort = await tRouter.listen('127.0.0.1', 0);
+      tBase = `http://127.0.0.1:${tPort}`;
+      tWsBase = `ws://127.0.0.1:${tPort}`;
+    });
+
+    after(async () => {
+      tApi.stop();
+      await tRouter.close();
+      await new Promise<void>((resolve) => vncServer.close(() => resolve()));
+      await tRun.remove();
+    });
+
+    const openSession = async (token: string) => {
+      const res = await fetch(`${tBase}/v1/sessions`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ ephemeral: true }),
+      });
+      assert.equal(res.status, 201);
+      return (await res.json()) as { id: string; canTakeover: boolean; takeover: boolean; cdp_url: string };
+    };
+
+    const waitForUpgradeStatus = (path: string, headers: Record<string, string> = {}) =>
+      new Promise<number>((resolve) => {
+        const ws = new WebSocket(`${tWsBase}${path}`, { headers });
+        ws.once('unexpected-response', (_req, res) => {
+          ws.terminate();
+          resolve(res.statusCode ?? 0);
+        });
+        ws.once('open', () => {
+          ws.close();
+          resolve(101);
+        });
+        ws.once('error', () => undefined);
+      });
+
+    const waitFor = async (predicate: () => boolean, timeoutMs = 2_000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!predicate()) {
+        if (Date.now() > deadline) throw new Error('timed out waiting for condition');
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    };
+
+    it('defaults takeover to false, keeps it independent of cdp/liveView, and loads legacy tokens', async () => {
+      const dir = join(tRun.path, 'tk-legacy');
+      await mkdir(dir, { recursive: true });
+      const store = new TokenStore(dir);
+      await store.load();
+      await store.create('plain', undefined, { liveView: true });
+      await store.setCdp('plain', true);
+      assert.equal(store.canTakeover('plain'), false);
+      assert.equal(store.canAccessCdp('plain'), true);
+      assert.equal(store.canViewLive('plain'), true);
+      await store.setTakeover('plain', true);
+      assert.equal(store.canTakeover('plain'), true);
+      await store.setTakeover('plain', false);
+      assert.equal(store.canTakeover('plain'), false);
+
+      const sha256 = hashToken('bctl_old_tk').toString('hex');
+      await writeFile(join(dir, 'tokens.json'), JSON.stringify({
+        version: 1,
+        clients: [{ name: 'old-tk', sha256, createdAt: '2026-01-01T00:00:00.000Z' }],
+      }));
+      const reloaded = new TokenStore(dir);
+      await reloaded.load();
+      assert.equal(reloaded.canTakeover('old-tk'), false);
+    });
+
+    it('exposes canTakeover and enforces auth, ownership, method, and conflict semantics', async () => {
+      const created = await openSession(tokOwner);
+      assert.equal(created.canTakeover, true);
+      assert.equal(created.takeover, false);
+      const id = created.id;
+
+      try {
+        const listRes = await fetch(`${tBase}/v1/sessions`, { headers: { authorization: `Bearer ${tokOwner}` } });
+        assert.equal(listRes.status, 200);
+        const listed = (await listRes.json()) as { sessions: Array<{ id: string; canTakeover: boolean }> };
+        assert.equal(listed.sessions.find((s) => s.id === id)?.canTakeover, true);
+
+        // 401 unauthenticated
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST' })).status, 401);
+        assert.equal(await waitForUpgradeStatus(`/v1/sessions/${id}/live/vnc`), 401);
+
+        // 403 without takeover capability
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokNoTakeover}` } })).status, 403);
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover/release`, { method: 'POST', headers: { authorization: `Bearer ${tokNoTakeover}` } })).status, 403);
+        assert.equal(await waitForUpgradeStatus(`/v1/sessions/${id}/live/vnc`, { authorization: `Bearer ${tokNoTakeover}` }), 403);
+
+        // 405 wrong method
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'GET', headers: { authorization: `Bearer ${tokOwner}` } })).status, 405);
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover/release`, { method: 'GET', headers: { authorization: `Bearer ${tokOwner}` } })).status, 405);
+
+        // 400 invalid session ID
+        assert.equal((await fetch(`${tBase}/v1/sessions/bad/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 400);
+        assert.equal(await waitForUpgradeStatus('/v1/sessions/bad/live/vnc', { authorization: `Bearer ${tokOwner}` }), 400);
+
+        // 404 cross-client isolation & unknown session
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOther}` } })).status, 404);
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover/release`, { method: 'POST', headers: { authorization: `Bearer ${tokOther}` } })).status, 404);
+        assert.equal(await waitForUpgradeStatus(`/v1/sessions/${id}/live/vnc`, { authorization: `Bearer ${tokOther}` }), 404);
+        assert.equal((await fetch(`${tBase}/v1/sessions/s-000000000000/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 404);
+
+        // 409 on WS when takeover is not active
+        assert.equal(await waitForUpgradeStatus(`/v1/sessions/${id}/live/vnc`, { authorization: `Bearer ${tokOwner}` }), 409);
+
+        // 200 idempotent release when not active
+        const noopRelease = await fetch(`${tBase}/v1/sessions/${id}/takeover/release`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } });
+        assert.equal(noopRelease.status, 200);
+        assert.deepEqual(await noopRelease.json(), { session: id, takeover: false });
+
+        // 409 when held by a task run
+        const session = tSessions.get(id)!;
+        tHeld.add(session);
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 409);
+        tHeld.delete(session);
+
+        // 409 when already taken over by a dashboard operator
+        session.takeover = { by: 'github:1', credential: 'a'.repeat(64), startedAt: Date.now(), vncSocket: vncSocketPath };
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 409);
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover/release`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 409);
+        assert.equal(await waitForUpgradeStatus(`/v1/sessions/${id}/live/vnc`, { authorization: `Bearer ${tokOwner}` }), 409);
+        session.takeover = undefined;
+
+        // 409 when browser does not support takeover
+        const browserRecord = session.browser as unknown as Record<string, unknown>;
+        const origStartVnc = browserRecord.startVnc;
+        delete browserRecord.startVnc;
+        const checkRes = await fetch(`${tBase}/v1/sessions/${id}`, { headers: { authorization: `Bearer ${tokOwner}` } });
+        assert.equal(((await checkRes.json()) as { canTakeover: boolean }).canTakeover, false);
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 409);
+        browserRecord.startVnc = origStartVnc;
+
+        // takeover-only token without cdp still gets 403 on POST /v1/sessions
+        assert.equal((await fetch(`${tBase}/v1/sessions`, { headers: { authorization: `Bearer ${tokTakeoverOnly}` } })).status, 403);
+      } finally {
+        await fetch(`${tBase}/v1/sessions/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokOwner}` } });
+      }
+    });
+
+    it('bridges WS /live/vnc, gates CDP while active, tears down on release/revoke, and auto-releases after disconnect grace', async () => {
+      const created = await openSession(tokOwner);
+      const id = created.id;
+      const session = tSessions.get(id)!;
+      tEndReasons.length = 0;
+
+      try {
+        const startRes = await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } });
+        assert.equal(startRes.status, 200);
+        assert.deepEqual(await startRes.json(), { session: id, takeover: true });
+
+        // Leased CDP is blocked while takeover is active.
+        const cdpBlocked = await fetch(`${tBase}${new URL(created.cdp_url).pathname}/json/version`);
+        assert.equal(cdpBlocked.status, 409);
+
+        // Connect VNC WebSocket and verify bidirectional echo.
+        const ws1 = new WebSocket(`${tWsBase}/v1/sessions/${id}/live/vnc`, { headers: { authorization: `Bearer ${tokOwner}` } });
+        await new Promise<void>((resolve, reject) => {
+          ws1.once('open', resolve);
+          ws1.once('error', reject);
+        });
+        const echoed = await new Promise<Buffer>((resolve) => {
+          ws1.once('message', (data) => resolve(Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer)));
+          ws1.send(Buffer.from('RFB 003.008\n'));
+        });
+        assert.equal(echoed.toString('utf8'), 'RFB 003.008\n');
+
+        // Reconnect before grace period expires keeps takeover active.
+        const closed1 = new Promise<void>((resolve) => ws1.once('close', () => resolve()));
+        ws1.close();
+        await closed1;
+
+        const ws2 = new WebSocket(`${tWsBase}/v1/sessions/${id}/live/vnc`, { headers: { authorization: `Bearer ${tokOwner}` } });
+        await new Promise<void>((resolve, reject) => {
+          ws2.once('open', resolve);
+          ws2.once('error', reject);
+        });
+        assert.ok(session.takeover);
+
+        // Explicit release closes active WS immediately and restores CDP.
+        const closed2 = new Promise<void>((resolve) => ws2.once('close', () => resolve()));
+        const relRes = await fetch(`${tBase}/v1/sessions/${id}/takeover/release`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } });
+        assert.equal(relRes.status, 200);
+        assert.deepEqual(await relRes.json(), { session: id, takeover: false });
+        await closed2;
+        const cdpResumed = await fetch(`${tBase}${new URL(created.cdp_url).pathname}/json/version`);
+        assert.equal(cdpResumed.status, 200);
+
+        // Start again and verify disconnect grace-period auto-release.
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 200);
+        const ws3 = new WebSocket(`${tWsBase}/v1/sessions/${id}/live/vnc`, { headers: { authorization: `Bearer ${tokOwner}` } });
+        await new Promise<void>((resolve, reject) => {
+          ws3.once('open', resolve);
+          ws3.once('error', reject);
+        });
+        const closed3 = new Promise<void>((resolve) => ws3.once('close', () => resolve()));
+        ws3.close();
+        await closed3;
+        await waitFor(() => session.takeover === undefined);
+        assert.equal(tEndReasons.at(-1)?.reason, 'disconnected');
+
+        // Start again and verify closeClientTakeover tears down WS and releases takeover.
+        assert.equal((await fetch(`${tBase}/v1/sessions/${id}/takeover`, { method: 'POST', headers: { authorization: `Bearer ${tokOwner}` } })).status, 200);
+        const ws4 = new WebSocket(`${tWsBase}/v1/sessions/${id}/live/vnc`, { headers: { authorization: `Bearer ${tokOwner}` } });
+        await new Promise<void>((resolve, reject) => {
+          ws4.once('open', resolve);
+          ws4.once('error', reject);
+        });
+        const closed4 = new Promise<void>((resolve) => ws4.once('close', () => resolve()));
+        await tApi.closeClientTakeover('tk-owner');
+        await closed4;
+        assert.equal(session.takeover, undefined);
+      } finally {
+        await fetch(`${tBase}/v1/sessions/${id}`, { method: 'DELETE', headers: { authorization: `Bearer ${tokOwner}` } });
+      }
     });
   });
 });

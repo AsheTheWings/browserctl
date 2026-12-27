@@ -63,7 +63,7 @@ operator can opt a named client into stateless mode with
 | `sessions_close` | Closes any live session by `session_id` (requires `force: true` for `sign_in` sessions); requires session-management permission |
 | `session_open` | Binds one browser from the selected `provider` and `source` (or `ephemeral` / `profile`). Only lease providers accept `slot`. Fails fast on capacity by default; pass `wait_seconds` (0–60) to wait for a managed slot and optional `loopback_ports` to allow host loopback ports immediately |
 | `session_close` | Unbinds the session and detaches instead of closing an existing browser |
-| `session_status` | Describes the bound session (including `takeover`, `dashboard_url` for managed sessions, and any `loopback_allowed` ports) or returns `{"bound":false}` (with `previous_close_reason` when a prior session expired or disconnected) |
+| `session_status` | Describes the bound session (including `view`, `canTakeover`, `takeover`, `dashboard_url` for managed sessions, and any `loopback_allowed` ports) or returns `{"bound":false}` (with `previous_close_reason` when a prior session expired or disconnected) |
 | `session_file_put` | Decodes base64 into a file in the bound session's `uploads/` directory and returns its relative path and byte count |
 | `session_file_get` | Reads a path relative to the bound session's file area and returns the file as base64 |
 | `session_secret_prepare` | Mints a short-lived, single-use `PUT` URL to upload one or more secrets into the bound session from a local file |

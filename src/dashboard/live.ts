@@ -2,7 +2,7 @@
 // and screencast frames (multipart MJPEG).
 
 import type { ServerResponse } from 'node:http';
-import { isWindowBrowser } from '../browser/display.ts';
+import { isTakeoverBrowser, isWindowBrowser } from '../browser/display.ts';
 import { isPrivateProviderSession, type Session } from '../sessions/manager.ts';
 import type { Screencast, Stream } from './screencast.ts';
 
@@ -29,6 +29,10 @@ export function sessionView(session: Session): SessionView {
 export function clientSessionView(session: Session): ClientSessionView {
   const view = sessionView(session);
   return view === 'window' || view === 'screencast' ? view : 'none';
+}
+
+export function canTakeoverSession(session: Session): boolean {
+  return session.purpose === 'agent' && isTakeoverBrowser(session.browser);
 }
 
 export interface StreamWindowOptions {

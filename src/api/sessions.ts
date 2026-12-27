@@ -3,29 +3,57 @@
 // a takeover-gated CDP capability URL without going through Playwright MCP.
 
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import type { Duplex } from 'node:stream';
 import { SpanStatusCode, type Span } from '@opentelemetry/api';
+import { WebSocketServer } from 'ws';
 import type { AuditLog } from '../audit.ts';
 import { bearerToken, type TokenStore } from '../auth/tokens.ts';
 import { matchesPublicOrigin, RELAY_HOST, type Registration } from '../browser/relay.ts';
-import { clientSessionView, streamScreencastMjpeg, streamWindowVideo, type LiveStreamHandle, type WindowCloseReason } from '../dashboard/live.ts';
+import { canTakeoverSession, clientSessionView, streamScreencastMjpeg, streamWindowVideo, type LiveStreamHandle, type WindowCloseReason } from '../dashboard/live.ts';
 import type { Screencasts } from '../dashboard/screencast.ts';
+import { bridgeVnc } from '../dashboard/vnc.ts';
 import { BrowserctlError, errorClassOf } from '../errors.ts';
 import type { ProfileStore } from '../profiles/store.ts';
 import type { Providers } from '../providers/external.ts';
 import { MANAGED_PROVIDER } from '../providers/sources.ts';
-import { readBody, sendError, sendJson, statusForErrorClass, type HttpRouter } from '../server/http.ts';
-import { isExistingBrowser, sessionProvider, sourceLabel, type CloseReason, type Session, type SessionManager } from '../sessions/manager.ts';
+import { readBody, refuseUpgrade, sendError, sendJson, statusForErrorClass, type HttpRouter } from '../server/http.ts';
+import { isExistingBrowser, sessionProvider, sourceLabel, type CloseReason, type Session, type SessionManager, type TakeoverEndReason } from '../sessions/manager.ts';
 import { capacityFailure, resolveSessionSource, SESSION_ID_PATTERN } from '../sessions/source.ts';
 import { inSpan } from '../telemetry/signals.ts';
 
 const PREFIX = '/v1/sessions';
 const MAX_BODY_BYTES = 16 * 1024;
+export const TAKEOVER_DISCONNECT_GRACE_MS = 15_000;
 
-type ApiOperation = 'sessions.list' | 'sessions.create' | 'sessions.get' | 'sessions.delete' | 'sessions.live_window' | 'sessions.live_screencast' | 'unknown';
+type ApiOperation =
+  | 'sessions.list'
+  | 'sessions.create'
+  | 'sessions.get'
+  | 'sessions.delete'
+  | 'sessions.live_window'
+  | 'sessions.live_screencast'
+  | 'sessions.takeover_start'
+  | 'sessions.takeover_release'
+  | 'unknown';
 
 interface ApiSession {
   session: Session;
   registration: Registration;
+}
+
+interface TakeoverSocket {
+  sessionId: string;
+  owner: string;
+  close: () => void;
+}
+
+interface DisconnectTimer {
+  client: string;
+  timer: NodeJS.Timeout;
+}
+
+function clientTakeoverCredential(client: string): string {
+  return `client:${client}`;
 }
 
 export interface SessionApiOptions {
@@ -36,30 +64,43 @@ export interface SessionApiOptions {
   screencasts: Screencasts;
   audit: AuditLog;
   publicBaseUrl: string;
+  takeoverDisconnectGraceMs?: number;
 }
 
 export class SessionApiEndpoint {
   readonly #options: SessionApiOptions;
   readonly #publicOrigin: URL;
+  readonly #vncServer = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024, perMessageDeflate: false });
   readonly #sessions = new Map<string, ApiSession>();
   readonly #liveStreams = new Set<LiveStreamHandle>();
+  readonly #takeoverSockets = new Set<TakeoverSocket>();
+  readonly #disconnectTimers = new Map<string, DisconnectTimer>();
+  readonly #takeoverDisconnectGraceMs: number;
 
   constructor(options: SessionApiOptions) {
     this.#options = options;
     this.#publicOrigin = new URL(options.publicBaseUrl);
+    this.#takeoverDisconnectGraceMs = options.takeoverDisconnectGraceMs ?? TAKEOVER_DISCONNECT_GRACE_MS;
     options.sessions.onClose((session) => {
       for (const stream of this.#liveStreams) {
         if (stream.browser === session.id) stream.close('session_closed', true);
       }
+      this.#clearDisconnectTimer(session.id);
+      this.#closeTakeoverSocketsForSession(session.id);
       const entry = this.#sessions.get(session.id);
       if (!entry) return;
       this.#sessions.delete(session.id);
       entry.registration.revoke();
     });
+    options.sessions.onTakeoverEnd?.((session) => {
+      this.#clearDisconnectTimer(session.id);
+      this.#closeTakeoverSocketsForSession(session.id);
+    });
   }
 
   mount(router: HttpRouter): void {
     router.route(PREFIX, (request, response, url) => this.#handle(request, response, url));
+    router.upgrade(PREFIX, (request, socket, head, url) => this.#upgrade(request, socket, head, url));
   }
 
   /** Close every API-leased session owned by a client, such as when CDP access is denied. */
@@ -81,11 +122,63 @@ export class SessionApiEndpoint {
     }
   }
 
-  stop(): void {
-    for (const stream of [...this.#liveStreams]) stream.close('shutdown');
+  /** Close every active client VNC WebSocket and release any client-owned takeover for a client. */
+  async closeClientTakeover(client: string, reason: TakeoverEndReason = 'released'): Promise<void> {
+    const credential = clientTakeoverCredential(client);
+    for (const [sessionId, entry] of [...this.#disconnectTimers]) {
+      if (entry.client === client) {
+        clearTimeout(entry.timer);
+        this.#disconnectTimers.delete(sessionId);
+      }
+    }
+    for (const handle of [...this.#takeoverSockets]) {
+      if (handle.owner === client) handle.close();
+    }
+    const active = this.#options.sessions.list().filter((session) => session.takeover?.credential === credential);
+    await Promise.all(active.map((session) => this.#options.sessions.releaseTakeover(session, client, reason).catch(() => undefined)));
   }
 
-  #route(method: string | undefined, pathname: string): { operation: ApiOperation; id?: string; allow?: string; live?: boolean } {
+  stop(): void {
+    for (const stream of [...this.#liveStreams]) stream.close('shutdown');
+    for (const entry of this.#disconnectTimers.values()) clearTimeout(entry.timer);
+    this.#disconnectTimers.clear();
+    for (const handle of [...this.#takeoverSockets]) handle.close();
+  }
+
+  #clearDisconnectTimer(sessionId: string): void {
+    const entry = this.#disconnectTimers.get(sessionId);
+    if (!entry) return;
+    clearTimeout(entry.timer);
+    this.#disconnectTimers.delete(sessionId);
+  }
+
+  #closeTakeoverSocketsForSession(sessionId: string): void {
+    for (const handle of [...this.#takeoverSockets]) {
+      if (handle.sessionId === sessionId) handle.close();
+    }
+  }
+
+  #hasTakeoverSocket(sessionId: string): boolean {
+    for (const handle of this.#takeoverSockets) {
+      if (handle.sessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  #scheduleDisconnectRelease(session: Session, client: string): void {
+    this.#clearDisconnectTimer(session.id);
+    const credential = clientTakeoverCredential(client);
+    const timer = setTimeout(() => {
+      this.#disconnectTimers.delete(session.id);
+      if (this.#hasTakeoverSocket(session.id)) return;
+      if (session.state !== 'ready' || session.takeover?.credential !== credential) return;
+      void this.#options.sessions.releaseTakeover(session, client, 'disconnected').catch(() => undefined);
+    }, this.#takeoverDisconnectGraceMs);
+    timer.unref();
+    this.#disconnectTimers.set(session.id, { client, timer });
+  }
+
+  #route(method: string | undefined, pathname: string): { operation: ApiOperation; id?: string; allow?: string; live?: boolean; takeover?: boolean } {
     if (pathname === PREFIX) {
       if (method === 'GET') return { operation: 'sessions.list' };
       if (method === 'POST') return { operation: 'sessions.create' };
@@ -99,6 +192,16 @@ export class SessionApiEndpoint {
         const id = parts[0]!;
         if (method === 'GET') return { operation: parts[2] === 'window' ? 'sessions.live_window' : 'sessions.live_screencast', id, live: true };
         return { operation: 'unknown', id, allow: 'GET', live: true };
+      }
+      if (parts.length === 2 && parts[1] === 'takeover') {
+        const id = parts[0]!;
+        if (method === 'POST') return { operation: 'sessions.takeover_start', id, takeover: true };
+        return { operation: 'unknown', id, allow: 'POST', takeover: true };
+      }
+      if (parts.length === 3 && parts[1] === 'takeover' && parts[2] === 'release') {
+        const id = parts[0]!;
+        if (method === 'POST') return { operation: 'sessions.takeover_release', id, takeover: true };
+        return { operation: 'unknown', id, allow: 'POST', takeover: true };
       }
       if (parts.length !== 1) return { operation: 'unknown' };
       if (method === 'GET') return { operation: 'sessions.get', id: rest };
@@ -145,6 +248,7 @@ export class SessionApiEndpoint {
       last_activity: new Date(session.lastActivity).toISOString(),
       idle_seconds: Math.max(0, Math.floor((Date.now() - session.lastActivity) / 1000)),
       view: clientSessionView(session),
+      canTakeover: canTakeoverSession(session),
       takeover: Boolean(session.takeover),
       ...(provider === MANAGED_PROVIDER && { dashboard_url: `${publicBase}/dashboard/` }),
       ...(session.loopbackProxy && session.loopbackProxy.list().length > 0 && { loopback_allowed: session.loopbackProxy.list() }),
@@ -164,6 +268,10 @@ export class SessionApiEndpoint {
       if (matched.live) {
         if (!this.#options.tokens.canViewLive(client)) {
           return this.#fail(response, span, 403, 'unauthorized', 'this client cannot access live session views');
+        }
+      } else if (matched.takeover) {
+        if (!this.#options.tokens.canTakeover(client)) {
+          return this.#fail(response, span, 403, 'unauthorized', 'this client cannot take over sessions');
         }
       } else if (!this.#options.tokens.canAccessCdp(client)) {
         return this.#fail(response, span, 403, 'unauthorized', 'this client cannot access the session CDP API');
@@ -192,6 +300,10 @@ export class SessionApiEndpoint {
             return this.#liveWindow(client, matched.id!, response, span);
           case 'sessions.live_screencast':
             return this.#liveScreencast(client, matched.id!, url, response, span);
+          case 'sessions.takeover_start':
+            return await this.#startTakeover(client, matched.id!, response, span);
+          case 'sessions.takeover_release':
+            return await this.#releaseTakeover(client, matched.id!, response, span);
         }
       } catch (error) {
         const errorClass = errorClassOf(error);
@@ -352,6 +464,74 @@ export class SessionApiEndpoint {
       throw new BrowserctlError('not_found', `no session ${id}`);
     }
     return session;
+  }
+
+  async #startTakeover(client: string, id: string, response: ServerResponse, span: Span): Promise<void> {
+    const session = this.#ownedLiveSession(client, id);
+    span.setAttribute('browserctl.session.id', session.id);
+    if (!canTakeoverSession(session)) {
+      throw new BrowserctlError('conflict', 'this session does not support interactive takeover');
+    }
+    const credential = clientTakeoverCredential(client);
+    if (session.takeover && session.takeover.credential !== credential) {
+      throw new BrowserctlError('conflict', 'this session is already in takeover');
+    }
+    this.#clearDisconnectTimer(session.id);
+    await this.#options.sessions.startTakeover(session, client, credential);
+    this.#respond(response, span, 200, { session: session.id, takeover: true });
+  }
+
+  async #releaseTakeover(client: string, id: string, response: ServerResponse, span: Span): Promise<void> {
+    const session = this.#ownedLiveSession(client, id);
+    span.setAttribute('browserctl.session.id', session.id);
+    const credential = clientTakeoverCredential(client);
+    if (session.takeover && session.takeover.credential !== credential) {
+      throw new BrowserctlError('conflict', 'an operator holds takeover of this session');
+    }
+    this.#clearDisconnectTimer(session.id);
+    await this.#options.sessions.releaseTakeover(session, client, 'released');
+    this.#respond(response, span, 200, { session: session.id, takeover: false });
+  }
+
+  #upgrade(request: IncomingMessage, socket: Duplex, head: Buffer, url: URL): void {
+    const rest = url.pathname.startsWith(`${PREFIX}/`) ? url.pathname.slice(PREFIX.length + 1) : '';
+    const parts = rest.split('/');
+    if (parts.length !== 3 || parts[1] !== 'live' || parts[2] !== 'vnc') {
+      return refuseUpgrade(socket, 404, 'Not Found');
+    }
+    const client = this.#options.tokens.authenticate(bearerToken(request.headers.authorization));
+    if (!client) return refuseUpgrade(socket, 401, 'Unauthorized');
+    if (!this.#options.tokens.canTakeover(client)) return refuseUpgrade(socket, 403, 'Forbidden');
+    const id = parts[0]!;
+    if (!SESSION_ID_PATTERN.test(id)) return refuseUpgrade(socket, 400, 'Bad Request');
+    const session = this.#options.sessions.get(id);
+    if (!session || session.client !== client || session.state !== 'ready') {
+      return refuseUpgrade(socket, 404, 'Not Found');
+    }
+    const credential = clientTakeoverCredential(client);
+    if (!session.takeover || session.takeover.credential !== credential) {
+      return refuseUpgrade(socket, 409, 'Conflict');
+    }
+    const vncSocket = session.takeover.vncSocket;
+    this.#vncServer.handleUpgrade(request, socket, head, (ws) => {
+      const rechecked = this.#options.tokens.authenticate(bearerToken(request.headers.authorization));
+      if (rechecked !== client || !this.#options.tokens.canTakeover(client)) {
+        return ws.close(1008, 'access revoked');
+      }
+      if (session.state !== 'ready' || !session.takeover || session.takeover.credential !== credential) {
+        return ws.close(1001, 'takeover ended');
+      }
+      this.#clearDisconnectTimer(session.id);
+      const close = bridgeVnc(ws, vncSocket, () => this.#options.sessions.touch(session));
+      const handle: TakeoverSocket = { sessionId: session.id, owner: client, close };
+      this.#takeoverSockets.add(handle);
+      ws.once('close', () => {
+        this.#takeoverSockets.delete(handle);
+        if (!this.#hasTakeoverSocket(session.id) && session.state === 'ready' && session.takeover?.credential === credential) {
+          this.#scheduleDisconnectRelease(session, client);
+        }
+      });
+    });
   }
 
   #liveWindow(client: string, id: string, response: ServerResponse, span: Span): void {

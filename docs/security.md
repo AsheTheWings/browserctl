@@ -45,6 +45,16 @@ views of their own ready sessions at `/v1/sessions/:id/live/window` and
 tokens without `liveView` answer `403`, other clients' or unknown sessions
 answer `404`, and denying `live-view` or revoking the token closes active
 streams at once.
+Clients explicitly granted `takeover` access via
+`browserctl admin tokens takeover <name> allow` can start and release
+interactive takeover on their own ready, takeover-capable sessions at
+`POST /v1/sessions/:id/takeover` and `POST /v1/sessions/:id/takeover/release`,
+and bridge RFB input at `WS /v1/sessions/:id/live/vnc`. Missing or invalid
+tokens answer `401`, tokens without `takeover` answer `403`, other clients' or
+unknown sessions answer `404`, and unsupported, task-held, operator-held, or
+inactive-takeover requests answer `409`. Denying `takeover` or revoking the
+token closes active client VNC WebSockets and releases any takeover owned by
+that client at once.
 The relay answers 404 for a wrong or revoked capability, and the dashboard
 checks its own session cookie and Origin before any state change or live
 view.
